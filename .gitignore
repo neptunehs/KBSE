@@ -1,0 +1,56 @@
+# Build artifacts
+*.obj
+*.exp
+*.lib
+*.dll
+*.exe
+*.map
+kbse.log
+kbse_crash.txt
+kbse_crash.dmp
+
+# Reverse engineering / analysis scripts
+_check_*.py
+_disasm*.py
+_dump*.py
+_find*.py
+_findsetglobal.py
+analyze_*.py
+check_*.py
+disasm_*.py
+find_*.py
+tbl_*.py
+
+# Trellis workflow system (internal, not for GitHub)
+.trellis/
+
+# External repos / extracted game files
+/KenshiLua-main/
+/dxvk-master/
+/f4se-master/
+/kb.exe/
+/kbDarkside.exe/
+/BakaScrapHeap-master/
+/exe_shaders_v3/
+/exe_shaders_v3_txt/
+/fbx/maria/
+/ufbx-main/
+/kbse/ui/
+
+# Root-level work directories (not part of project source)
+/research/
+/tasks/
+/kbse/lib/
+
+# Separate / experimental tools (not in main build)
+/kbse_loader.cpp
+/kbse_memscan.cpp
+/kbse_verify.cpp
+/kbse_inject.exe
+/kbse_loader.exe
+/dump_fbx.exe
+
+# IDE / temp
+.vs/
+*.user
+*.suo
