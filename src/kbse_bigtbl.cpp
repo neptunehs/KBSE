@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <cstdio>
 #include "kblog.h"
+#define KBSE_DLL_ADAPT_VERSION 16   // built against core v16 (GetCoreVersion check)
 #include "PluginAPI.h"
+
+KBSE_EXPORT_ADAPT_VERSION();
 
 static int g_obs=0;
 static DWORD g_atomTbl=0,g_atomOrig=0,g_atomCnt=0;
@@ -108,7 +111,7 @@ extern "C" __declspec(dllexport) bool KBSEPlugin_Load(const KBSEInterface* kb){
         g_atomTbl=AllocTbl(atomSlots,meta);if(!g_atomTbl)return 0;
         int mask=atomSlots-1;
 
-        // Hook 1a: atom insert → redirect ESI to g_atomTbl
+        // Hook 1a: atom insert function → redirect ESI to g_atomTbl
         e=b+0x16C60;ret=e+5;
         tramp=(BYTE*)VirtualAlloc(0,256,0x1000,0x40);if(!tramp)return 0;
         p=tramp;
@@ -141,7 +144,7 @@ extern "C" __declspec(dllexport) bool KBSEPlugin_Load(const KBSEInterface* kb){
         *p++=0xE9;{DWORD rj=ret-(DWORD)(p+4);*(DWORD*)p=rj;p+=4;}
         r=(DWORD)tramp-e-5;WriteByte(e,0xE9);WriteDword(e+1,r);
 
-        // Hook 2a: atom lookup → redirect EDI to g_atomTbl
+        // Hook 2a: atom lookup function → redirect EDI to g_atomTbl
         e=b+0x17190;ret=e+5;
         tramp=(BYTE*)VirtualAlloc(0,256,0x1000,0x40);if(!tramp)return 0;
         p=tramp;
@@ -164,7 +167,7 @@ extern "C" __declspec(dllexport) bool KBSEPlugin_Load(const KBSEInterface* kb){
         g_kvTbl=AllocTbl(kvSlots,meta);if(!g_kvTbl)return 0;
         int mask=kvSlots-1;
 
-        // Hook 1b: kv insert → call ZeroKVTableIfChanged,
+        // Hook 1b: kv insert function → call ZeroKVTableIfChanged,
         // then redirect arg_0 to g_kvTbl
         e=b+0x177360;ret=e+6;
         tramp=(BYTE*)VirtualAlloc(0,512,0x1000,0x40);if(!tramp)return 0;
@@ -207,8 +210,8 @@ extern "C" __declspec(dllexport) bool KBSEPlugin_Load(const KBSEInterface* kb){
         *p++=0xE9;r=ret-(DWORD)(p+4);*(DWORD*)p=r;p+=4; // jmp e+6
         r=(DWORD)tramp-e-5;WriteByte(e,0xE9);WriteDword(e+1,r);
 
-        // Hook 2b: kv lookup → redirect EDI if g_kvOrig
-        // For non-KV tables (e.g. BMA table), copy [edi+0x1000] → [edi+0x4000]
+        // Hook 2b: kv lookup function → redirect EDI if g_kvOrig
+        // For non-KV tables (e.g. BMA table from engine function), copy [edi+0x1000] → [edi+0x4000]
         // to ensure correct metadata is read from offset 0x4000.
         e=b+0x16B00;ret=e+5;
         tramp=(BYTE*)VirtualAlloc(0,256,0x1000,0x40);if(!tramp)return 0;

@@ -155,7 +155,7 @@ struct Hook {
 
     ~Hook() { Uninstall(); }
 
-    bool Install(DWORD targetAddr, void* hookFunc) {
+    bool Install(DWORD targetAddr, void* hookFunc, DWORD* outTrampoline = nullptr) {
         if (installed) return false;
         if (!targetAddr || !hookFunc) return false;
         target = targetAddr;
@@ -199,6 +199,11 @@ struct Hook {
         DWORD relBack = jmpBackAddr - ((DWORD)trampoline + savedLen + 5);
         trampoline[savedLen] = 0xE9;
         std::memcpy(trampoline + savedLen + 1, &relBack, 4);
+
+        // 在写入 JMP 之前先把 trampoline 地址交给调用方——关闭"JMP 已生效但全局
+        // trampoline 指针仍是 0"的启动竞态（worker 线程在安装窗口期调用被钩函数
+        // → jmp [全局] 读到 BSS 0 → EIP=0 静默崩溃）。
+        if (outTrampoline) *outTrampoline = (DWORD)trampoline;
 
         DWORD hookAddr = (DWORD)hookFunc;
         DWORD relHook = hookAddr - (target + 5);

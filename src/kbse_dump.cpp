@@ -3,8 +3,8 @@
 // into a standalone plugin using core's centralized D3D9 hooks.
 //
 // Self-installs (not via core):
-//   - palette buffer hook (game-specific)
-//   - console output hook (game-specific)
+//   - palette hook (game-specific)
+//   - console hook (game-specific)
 //   - WriteConsoleA hook (game-specific)
 //
 // Uses core's centralized hooks:
@@ -20,7 +20,10 @@
 #include <cstdarg>
 
 #include "kblog.h"
+#define KBSE_DLL_ADAPT_VERSION 16   // built against core v16 (GetCoreVersion check)
 #include "PluginAPI.h"
+
+KBSE_EXPORT_ADAPT_VERSION();
 
 // For PNG screenshot
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -79,7 +82,7 @@ static float g_paletteBuffer[1024][4];
 static char g_lastModelFile[260] = {0};
 static int g_lastModelFileFrame = 0;
 
-// Model name from the mesh render hook — accurate per-DIP model name
+// Model name from the render model-name function (render hook) — accurate per-DIP model name
 static char g_currentModelName[260] = {0};
 
 static const char* GetCurrentModelName() {
@@ -433,7 +436,7 @@ static void DoClickCapture(IDirect3DDevice9* device, int cursorX, int cursorY, i
 }
 
 // ====================================================================
-// Palette buffer hook (ported from d3d9_proxy.cpp)
+// Palette buffer hook (palette hook, ported from d3d9_proxy.cpp)
 // ====================================================================
 
 static void* g_addr6D1670 = NULL;
@@ -509,7 +512,7 @@ static void InstallPaletteHook() {
 }
 
 // ====================================================================
-// Console output hook (ported from d3d9_proxy.cpp)
+// Console output hook (console hook, ported from d3d9_proxy.cpp)
 // ====================================================================
 
 static void* g_addr6CA430 = NULL;
@@ -1009,7 +1012,7 @@ static void DumpSVSPost(IDirect3DDevice9* device, IDirect3DVertexShader9* pShade
     }
 }
 
-// ── Mesh loading callback (model filename tracking) ──────────────────────
+// ── mesh-loading callback (model filename tracking) ──────────────────
 static void DumpSub828BB0Callback(const char* filename, void* meshPtr) {
     if (!filename) return;
     // Extract just the basename from the path
@@ -1023,7 +1026,7 @@ static void DumpSub828BB0Callback(const char* filename, void* meshPtr) {
     KBLog("DumpPlugin: Model loaded: %s", fname);
 }
 
-// ── Mesh render callback (accurate per-mesh-render model name) ─────────
+// ── render model-name callback (accurate per-mesh-render model name) ─────
 static void DumpSub807C90Callback(const char* modelName, void* meshPtr) {
     (void)meshPtr;
     if (modelName && modelName[0]) {
@@ -1103,18 +1106,18 @@ extern "C" __declspec(dllexport) bool KBSEPlugin_Load(const KBSEInterface* kbse)
         KBLog("DumpPlugin: RegisterCreateFileACallback not available");
     }
 
-    // ── Register mesh loading callback (model filename tracking) ──────
+    // ── Register mesh-loading callback (model filename tracking) ───────
     if (kbse->RegisterSub828BB0Callback) {
         kbse->RegisterSub828BB0Callback(DumpSub828BB0Callback);
-        KBLog("DumpPlugin: mesh loading callback registered");
+        KBLog("DumpPlugin: mesh-loading callback registered");
     } else {
         KBLog("DumpPlugin: RegisterSub828BB0Callback not available");
     }
 
-    // ── Register mesh render callback (per-mesh-render model name) ────
+    // ── Register render model-name callback (per-mesh-render model name) ─
     if (kbse->RegisterSub807C90Callback) {
         kbse->RegisterSub807C90Callback(DumpSub807C90Callback);
-        KBLog("DumpPlugin: mesh render callback registered");
+        KBLog("DumpPlugin: render model-name callback registered");
     } else {
         KBLog("DumpPlugin: RegisterSub807C90Callback not available");
     }

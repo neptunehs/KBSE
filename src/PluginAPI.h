@@ -38,6 +38,36 @@ typedef bool (*KBSE_CreateFileA_Callback)(
     DWORD dwFlagsAndAttributes, HANDLE hTemplateFile,
     HANDLE* outHandle);
 
+// ── File I/O callbacks (v11+) ──────────────────────────────────────────────
+// ReadFile callback — pre-hook. Called BEFORE the real ReadFile runs.
+// Return true AND set *served=true to have the read fully handled by the
+// callback (callback filled lpBuffer and wrote *lpNumberOfBytesRead); core
+// then returns TRUE without calling the real function. Return false (or true
+// with *served=false) to fall through to the real ReadFile.
+typedef bool (*KBSE_ReadFile_Callback)(
+    HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead,
+    LPDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped, bool* served);
+
+// SetFilePointer callback — post-hook (called AFTER the real call).
+// result = what the real SetFilePointer returned (new low-order position).
+// lpResultOverride: 可选 out-param。回调可写入覆写值，core 将把它作为返回值
+// 交给游戏（用于位置查询：缓存把 OS 指针停在预读末尾 bufEnd，查询必须返回
+// 游戏逻辑位置 logicalPos 而非 bufEnd）。
+typedef void (*KBSE_SetFilePointer_Callback)(
+    HANDLE hFile, LONG lDistanceToMove, PLONG lpDistanceToMoveHigh,
+    DWORD dwMoveMethod, DWORD result, DWORD* lpResultOverride);
+
+// SetFilePointerEx callback — post-hook (called AFTER the real call).
+// succeeded = return value of the real SetFilePointerEx.
+// lpNewFilePointer: 真调用写入的"新位置"。回调可覆写（用于位置查询：返回
+// 逻辑位置而非预读停靠的 bufEnd）。
+typedef void (*KBSE_SetFilePointerEx_Callback)(
+    HANDLE hFile, LARGE_INTEGER liDistanceToMove, DWORD dwMoveMethod,
+    BOOL succeeded, PLARGE_INTEGER lpNewFilePointer);
+
+// CloseHandle callback — post-hook (called AFTER the real CloseHandle runs).
+typedef void (*KBSE_CloseHandle_Callback)(HANDLE hObject);
+
 // GetTickCount callback. realValue = what the real function returned.
 // Return true to replace return with *outValue.
 typedef bool (*KBSE_GetTickCount_Callback)(DWORD realValue, DWORD* outValue);
@@ -126,7 +156,7 @@ typedef void (*KBSE_PeekMessageW_Callback)(LPMSG lpMsg, BOOL result);
 // Mesh loading callback — called when game loads a BMA/BMS mesh
 typedef void (*KBSE_Sub828BB0_Callback)(const char* filename, void* meshPtr);
 
-// Mesh render callback — called after game renders a mesh (one per mesh)
+// Render callback — called after game renders a mesh (one per mesh)
 // modelName: model filename resolved from the hash table by mesh pointer
 // meshPtr: pointer to the mesh that was rendered
 typedef void (*KBSE_Sub807C90_Callback)(const char* modelName, void* meshPtr);
@@ -156,6 +186,71 @@ typedef void (*KBSE_MessageBoxW_Callback)(LPCWSTR text, LPCWSTR caption, UINT uT
 // Receives opaque lua_State* when called by Lua VM. Plugins provide the body;
 // core owns registration into the Lua VM (lua_pushcclosure + lua_setfield).
 typedef int (*KBSE_LuaFunction)(void* luaState);
+
+// ── Plugin crash snapshot registry (v9+) ──────────────────────────────────
+// Plugin crash snapshot callback — writes formatted text into out, returns
+// bytes written (0 = nothing). Called by core's GetCrashSnapshots from crash
+// handlers (VEH); MUST be crash-safe (no heap/locks/deadlocks).
+typedef int (*KBSE_CrashSnapshot_Callback)(char* out, int outSize);
+
+// Animation load interception callback (v10+). Called by core inside the
+// game's animation loader when a unit plays a named action. Return true and
+// set *fileName to override the bsa that gets loaded.
+// unit = the atom body (client_arena_actor_c +0x10) playing the action.
+typedef bool (*KBSE_AnimLoad_Callback)(void* unit, const char* actionName, char** fileName);
+
+// ── KFS file-object method callbacks (v13+) ───────────────────────────────
+// kb.exe parses .kfs archives through a shared file-object method table
+// (open / read / write / pos-query / seek / close methods)
+// The structure parser
+// issues millions of 1-byte reads through the READ method. These callbacks let
+// a plugin virtualize read/seek/pos-query/close and serve bytes from a
+// read-ahead buffer (the "replace the slow primitive" approach).
+//
+// KfsRead — pre-hook on the kfs read method. EDX = hFile+1 (the object stores
+// HANDLE+1); here hFile is the real OS handle (already decremented). Return
+// true AND set *servedOut to the exact byte count written into lpBuffer to
+// consume the read (core returns that count to the game without calling the
+// original ReadFile). Return false to fall through.
+typedef bool (*KBSE_KfsRead_Callback)(
+    HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD* servedOut);
+
+// KfsSeek — pre-hook on the kfs seek method. moveMethod: 0=FILE_BEGIN,
+// 1=FILE_CURRENT, 2=FILE_END (normalized by the original). The original
+// SetFilePointer ALWAYS runs after the callbacks (OS pointer stays in sync);
+// the callback only updates virtual state.
+typedef void (*KBSE_KfsSeek_Callback)(HANDLE hFile, DWORD offset, DWORD moveMethod);
+
+// KfsPosQuery — pre-hook on the kfs position-query method. Return the virtual
+// position, or (DWORD)-1 to fall through to the original query.
+typedef DWORD (*KBSE_KfsPosQuery_Callback)(HANDLE hFile);
+
+// KfsClose — pre-hook on the kfs close method. The original CloseHandle always
+// runs after the callbacks; use this to free cache state.
+typedef void (*KBSE_KfsClose_Callback)(HANDLE hFile);
+
+// KfsArchiveOpen — v14 callback. Fired by the core right after the game's kfs
+// archive-open function returns. hFile = real OS handle.
+// cdOffset = central-directory offset, cdSize = central-directory size,
+// baseOffset = archive base offset. The absolute central-directory start is
+// cdOffset + baseOffset (the exact target the game seeks to before parsing
+// each entry). A plugin can preload [cdOffset+baseOffset,
+// cdOffset+baseOffset+cdSize) at open so the millions of 1-byte structure
+// reads are served from memory (DS servlib::zip_file_c approach).
+typedef void (*KBSE_ArchiveOpen_Callback)(
+    HANDLE hFile, DWORD64 cdOffset, DWORD64 cdSize, DWORD64 baseOffset);
+
+// DeleteFileA callback (v15+) — pre-hook (called BEFORE the real DeleteFileA
+// runs). lpFileName = the path about to be deleted. Plugins use this to snapshot
+// a save file before the game destroys it (KBCW save = temp write →
+// DeleteFileA(old .sav) → MoveFileA(temp → .sav)).
+typedef void (*KBSE_DeleteFileA_Callback)(LPCSTR lpFileName);
+
+// MoveFileA callback (v15+) — post-hook (called AFTER the real MoveFileA runs).
+// result = the real MoveFileA return value (nonzero = success). Used to validate
+// a freshly-renamed save file and auto-rollback on structural corruption.
+typedef void (*KBSE_MoveFileA_Callback)(
+    LPCSTR lpExistingFileName, LPCSTR lpNewFileName, BOOL result);
 
 struct KBSEInterface {
     UInt32  kbseVersion;
@@ -233,7 +328,7 @@ struct KBSEInterface {
     // Mesh loading callback registration
     bool (*RegisterSub828BB0Callback)(KBSE_Sub828BB0_Callback callback);
 
-    // Mesh render callback registration
+    // Render callback registration
     bool (*RegisterSub807C90Callback)(KBSE_Sub807C90_Callback callback);
 
     // Lua loader callback registration
@@ -268,6 +363,101 @@ struct KBSEInterface {
     // crash report: last reg source, saved reg list, VM state, hook flags.
     // Callable from crash handlers (VEH). Returns false if unavailable.
     bool (*GetLuaRegCrashState)(char* out, int outSize);
+
+    // ── Plugin crash snapshot registry (v9+) ────────────────────────────────
+    // Register a crash-time snapshot callback (any plugin, opt-in).
+    bool (*RegisterCrashSnapshotCallback)(KBSE_CrashSnapshot_Callback callback);
+
+    // Enumerate all registered plugin crash snapshots into out (concatenated).
+    // Crash-handler safe; returns false if no callbacks registered.
+    bool (*GetCrashSnapshots)(char* out, int outSize);
+
+    // ── Animation load interception (v10+) ──────────────────────────────────
+    // Called by core when the game's animation loader loads a
+    // .bsa for a unit playing a named action. unit = the atom body
+    // (client_arena_actor_c +0x10; 0 if not inside a unit action playback),
+    // actionName = action being played (e.g. "attack"), fileName = the bsa
+    // filename about to be loaded. A callback may replace *fileName with an
+    // override (must point to a stable string) and return true; the loader
+    // will use the replaced name.
+    bool (*RegisterAnimLoadCallback)(KBSE_AnimLoad_Callback callback);
+
+    // ── File I/O hook registration (v11+) ──────────────────────────────────
+    // Centralized ReadFile / SetFilePointer / SetFilePointerEx / CloseHandle
+    // hooks. Core installs one hook per API; plugins register callbacks.
+    // NOTE: appended at the END of the struct — all interface versions are
+    // append-only so prebuilt plugin DLLs keep valid member offsets.
+    bool (* RegisterReadFileCallback)(KBSE_ReadFile_Callback callback);
+    bool (* RegisterSetFilePointerCallback)(KBSE_SetFilePointer_Callback callback);
+    bool (* RegisterSetFilePointerExCallback)(KBSE_SetFilePointerEx_Callback callback);
+    bool (* RegisterCloseHandleCallback)(KBSE_CloseHandle_Callback callback);
+
+    // ── Real file I/O accessors (v11+) ─────────────────────────────────────
+    // True (trampoline) function pointers — bypass all callbacks, never
+    // re-enter the hooks. Needed by plugins that issue their own real file
+    // reads (e.g. a read-ahead cache) on handles the game opened.
+    BOOL (WINAPI * RealReadFile)(HANDLE hFile, LPVOID lpBuffer,
+        DWORD nNumberOfBytesToRead, LPDWORD lpNumberOfBytesRead,
+        LPOVERLAPPED lpOverlapped);
+    BOOL (WINAPI * RealSetFilePointerEx)(HANDLE hFile,
+        LARGE_INTEGER liDistanceToMove, PLARGE_INTEGER lpNewFilePointer,
+        DWORD dwMoveMethod);
+    HANDLE (WINAPI * RealCreateFileW)(LPCWSTR lpFileName, DWORD dwDesiredAccess,
+        DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+        DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes,
+        HANDLE hTemplateFile);
+    HANDLE (WINAPI * RealCreateFileA)(LPCSTR lpFileName, DWORD dwDesiredAccess,
+        DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+        DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes,
+        HANDLE hTemplateFile);
+
+    // ── KFS file-object method hooks (v13+) ───────────────────────────────
+    // kb.exe (CW) / KBWotN.exe parse .kfs archives through a shared file-object
+    // method table (open / read / write / pos-query / seek / close).
+    // The structure
+    // parser issues millions of 1-byte reads through the READ method (2-4
+    // syscalls per header field). These hooks let a plugin virtualize the
+    // read/seek/pos-query/close methods for kfs handles and serve bytes from a
+    // read-ahead buffer (equivalent to DS's buffered servlib zip reader).
+    // NOTE: appended at the END of the struct — interface is append-only.
+    // (Type definitions live at the top of this header with the other
+    // callbacks: KBSE_KfsRead_Callback / KBSE_KfsSeek_Callback /
+    // KBSE_KfsPosQuery_Callback / KBSE_KfsClose_Callback.)
+
+    bool (* RegisterKfsReadCallback)(KBSE_KfsRead_Callback callback);
+    bool (* RegisterKfsSeekCallback)(KBSE_KfsSeek_Callback callback);
+    bool (* RegisterKfsPosQueryCallback)(KBSE_KfsPosQuery_Callback callback);
+    bool (* RegisterKfsCloseCallback)(KBSE_KfsClose_Callback callback);
+
+    // ── KFS archive-open hook (v14+) ────────────────────────────────────────
+    // Fires after the kfs archive-open function returns, with the archive
+    // object's central-directory geometry (cdOffset/cdSize/baseOffset) — lets a
+    // plugin preload the whole central directory at open so the subsequent
+    // entry-by-entry structure parsing hits memory. Appended at the END of the
+    // struct — the interface is append-only (prebuilt plugin DLLs read members
+    // by fixed offset; never insert mid-struct).
+    bool (* RegisterArchiveOpenCallback)(KBSE_ArchiveOpen_Callback callback);
+
+    // ── DeleteFileA / MoveFileA hooks (v15+) ───────────────────────────────
+    // KBCW saves via temp-file + DeleteFileA(old) + MoveFileA(temp→.sav), so a
+    // save guardian needs these two (the CreateFileW hook never sees the .sav
+    // itself). Appended at the END of the struct — interface is append-only.
+    bool (* RegisterDeleteFileACallback)(KBSE_DeleteFileA_Callback callback);
+    bool (* RegisterMoveFileACallback)(KBSE_MoveFileA_Callback callback);
+
+    // Real (trampoline) accessors — bypass all callbacks, never re-enter the
+    // hooks. For a plugin's own file management (snapshot/rollback copies).
+    BOOL (WINAPI * RealDeleteFileA)(LPCSTR lpFileName);
+    BOOL (WINAPI * RealMoveFileA)(LPCSTR lpExistingFileName, LPCSTR lpNewFileName);
+
+    // ── Core version query (v16+) ──────────────────────────────────────────
+    // Returns the current kbse_core release version (KBSE_CORE_VERSION in the
+    // core). A plugin may read this to learn the running core version. The core
+    // itself runs a unified startup version check against each plugin's
+    // declared adaptation version (KBSEPlugin_AdaptVersion) — plugins normally
+    // do NOT need to call this. Appended at the END of the struct — interface
+    // is append-only.
+    UInt32 (* GetCoreVersion)(void);
 };
 
 struct PluginInfo {
@@ -276,8 +466,31 @@ struct PluginInfo {
     UInt32  version;
 };
 
+// ── DLL adaptation-version export (v16+) ───────────────────────────────────
+// PLUGINS ONLY RECORD their adaptation version here; the CORE reads it and
+// runs the unified startup version check. Before including this header, define
+// KBSE_DLL_ADAPT_VERSION to the core version this plugin was built/adapted for
+// (see KBSE_CORE_VERSION in the core). Then place KBSE_EXPORT_ADAPT_VERSION()
+// anywhere at file scope — it exports KBSEPlugin_AdaptVersion(), which the core
+// probes via GetProcAddress. If not defined, the export returns 0 (generic).
+#ifndef KBSE_DLL_ADAPT_VERSION
+#define KBSE_DLL_ADAPT_VERSION 0
+#endif
+
+#define KBSE_EXPORT_ADAPT_VERSION() \
+    extern "C" __declspec(dllexport) ::UInt32 KBSEPlugin_AdaptVersion() { \
+        ::UInt32 v = (::UInt32)KBSE_DLL_ADAPT_VERSION; \
+        return v; \
+    }
+
 typedef bool (* _KBSEPlugin_Load)(const KBSEInterface* kbse);
 typedef bool (* _KBSEPlugin_Preload)(const KBSEInterface* kbse);
+
+// KBEE (editor.exe) plugin-load entry. Same signature as _KBSEPlugin_Load but
+// dispatched by the core ONLY under the KBEE (editor) host variant. A variant
+// plugin (e.g. kbee_crashlog) exports both: KBEEPlugin_Load = real loader,
+// KBSEPlugin_Load = refusal stub so it never loads as a game plugin.
+typedef bool (* _KBEEPlugin_Load)(const KBSEInterface* kbse);
 
 struct KBSEPluginVersionData {
     enum { kVersion = 1 };

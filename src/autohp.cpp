@@ -2,7 +2,10 @@
 #include <windows.h>
 #include <cstdio>
 #include "kblog.h"
+#define KBSE_DLL_ADAPT_VERSION 16   // built against core v16 (GetCoreVersion check)
 #include "PluginAPI.h"
+
+KBSE_EXPORT_ADAPT_VERSION();
 
 // ---------------------------------------------------------------------------
 // AutoHP — Force HP display ON in King's Bounty: Crossworlds

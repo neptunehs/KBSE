@@ -83,26 +83,25 @@ static bool InstallGameHooks() {
 
 ## Finding Offsets
 
-1. In your binary analysis tool, search for the RTTI TypeDescriptor string (e.g., `game_form_arena_c`)
-2. The TypeDescriptor is at a known `.rdata` address
-3. Follow the RTTI chain: TypeDescriptor → `__RTTICompleteObjectLocator` → `__RTTIClassHierarchyDescriptor` → `__RTTIBaseClassArray` → vtable
-4. The vtable's first entry is usually the destructor, second is the constructor
-5. The constructor's offset (= VA − `.text` section base) is what you hook
+1. Open `kb.exe` in a static-analysis tool
+2. Search for the RTTI TypeDescriptor string (e.g., `game_form_arena_c`)
+3. The TypeDescriptor is at a known `.rdata` address (e.g., `0xC1F9F8`)
+4. Follow the RTTI chain: TypeDescriptor → `__RTTICompleteObjectLocator` → `__RTTIClassHierarchyDescriptor` → `__RTTIBaseClassArray` → vtable
+5. The vtable's first entry is usually the destructor, second is the constructor
+6. Record the constructor's file offset (= VA - `.text` section base)
 
 ## Known Offsets (kb.exe, KB:CW)
 
-These constants are the symbolic names used with the KBSE form-hooking helpers:
-
 | Form Class | TypeDescriptor | Constructor Offset | Purpose |
 |---|---|---|---|
-| `game_form_arena_c` | arena TD | `0xDC3E9` | Arena battle |
-| `game_form_map_c` | map TD | `0x113DC0` | World map |
-| `game_form_loading_c` | loading TD | — | Loading screen |
-| `game_form_main_menu_c` | main-menu TD | — | Main menu |
+| `game_form_arena_c` | `0xC1F9F8` | `0xDC3E9` | Arena battle |
+| `game_form_map_c` | `0xC1F719` | `0x113DC0` | World map |
+| `game_form_loading_c` | `0xC1F6F8` | — | Loading screen |
+| `game_form_main_menu_c` | `0xC1F6D4` | — | Main menu |
 
 ## Constraints
 
-- Constructor offsets are specific to the game binary version. Other versions/games need re-discovery.
+- Offsets are specific to `kb.exe` version (KB:CW). Other versions/games need re-discovery.
 - Constructor hooks use a `__declspec(naked)` trampoline — must preserve all registers (eax, ecx, edx at minimum).
 - The trampoline must call the **real** constructor (`jmp [g_xxxTrampoline]`) — the hook is transparent to the game.
 - Hooks installed via `HookHelpers.h` (MinHook-compatible trampoline engine).

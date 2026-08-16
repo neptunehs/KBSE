@@ -11,7 +11,8 @@ Game.uiRestore <---- map<name, {data, size,
                      origCopy, origSize, active}>
 
                      VFS Inline Hook
-                     @ VFS load site
+                     @ 0x84671B
+                     (VFS open fn +0x3B)
                           |
                      VFS File Object
                      [4] = data ptr
@@ -20,11 +21,12 @@ Game.uiRestore <---- map<name, {data, size,
 
 ## VFS Inline Hook
 
-**Target**: Inside the game's VFS file-load function, right after the VFS load helper call — the exact instruction where the loaded file object's data pointer is stored. Intercepts EVERY `.ui` file load via VFS.
+**Target**: inside the VFS file-open function at offset +0x3B (`0x84671B`), right after a `call` to the file-object setup helper.
 
 **Overwritten bytes**: `89 44 24 10 3b c3` (`mov [esp+0x10],eax; cmp eax,ebx`)
 
 **Mechanism**: Intercepts EVERY `.ui` file load via VFS. Checks `g_uiReplacements` by filename.
+
 ### State Machine (per file entry)
 
 | `active` | VFS obj data == rep.data | Hook action |
@@ -62,7 +64,8 @@ All functions registered on the `Game` table via `RegisterLuaCFunction` (v5+).
 - `name`: `.ui` filename
 - `elementId`: element name (e.g. `"slot_20"`)
 - Removes all `gui_object_begin ... gui_object_end` blocks matching the element name
-- Clears any pending addition (add/del are independent toggles)
+- Does NOT clear pending additions — add & del coexist (multiple mods can modify
+  the same file; merge applies exclusions first, then the addition)
 - Calls `ApplyMergeNow` for immediate VFS data update
 
 ### `Game.uiDelByPos(name, x1, y1, x2, y2)`
@@ -70,19 +73,27 @@ All functions registered on the `Game` table via `RegisterLuaCFunction` (v5+).
 - `name`: `.ui` filename
 - `x1 y1 x2 y2`: position coordinates of the UI element
 - Removes blocks matching exact position
-- Clears any pending addition
+- Does NOT clear pending additions — add & del coexist (merge: exclusions first,
+  then addition)
 - Calls `ApplyMergeNow` for immediate VFS data update
 
-### `Game.uiAdd(name, content, [mode], [line])`
+### `Game.uiAdd(name, content, [pos])`
 
 - `name`: `.ui` filename
 - `content`: Lua string (raw `.ui` block text, e.g. `gui_object_begin...gui_object_end`)
-- `mode` (optional): insertion mode
-  - `0` (default): insert before file-level `gui_end`
-  - `1`: insert at beginning of file
-  - `2`: insert before specific line number (`line` param required)
-- `line` (optional): line number for mode `2`
-- Clears any pending exclusions (add/del are independent toggles)
+- `pos` (optional): insertion position
+  - `0` (default): insert at the end — before the file-level `gui_end`
+  - `N` (≥1): insert before line N (1 = first line = very top of file)
+    - line numbers past EOF also land before `gui_end` (never appended after it)
+- Does NOT clear pending exclusions — add & del coexist (merge: exclusions first,
+  then addition)
+
+> Note: `pos` is a single line position (not a mode enum). `pos=1` puts new UI at
+> the top of the file — this engine draws earlier-declared elements on top, so
+> elements added at the bottom (e.g. `pos=0`) can be covered by upper layers.
+> Multi-mod: uiAdd additions and uiDelByElement/uiDelByPos exclusions are both
+> kept and both applied per file, so different mods modifying the same .ui file
+> coexist. To reset a file fully use `Game.uiDel(name)` (deactivates + clears).
 
 ### `Game.uiInspect(name, [line])`
 
@@ -114,7 +125,7 @@ end
 
 Handlers can call any `Game.*` API functions to modify the UI content before it's displayed. Changes take effect immediately via `ApplyMergeNow`, which rebuilds the merged VFS buffer from the original content plus exclusions/additions.
 
-**Dispatch mechanism**: Resolved via game global chain (a game-global pointer, then two indirections to the active Lua VM state). No caching — avoids stale vm_state on save-load. SEH-wrapped for safety.
+**Dispatch mechanism**: Resolved via game global chain (`0x017A3F24 → +0x14 → +0x10`). No caching — avoids stale vm_state on save-load. SEH-wrapped for safety.
 
 ## ApplyMergeNow
 
@@ -129,7 +140,7 @@ Called automatically by `uiAdd`, `uiDelByElement`, `uiDelByPos`. Rebuilds the me
 ## vfs handler dispatch architecture
 
 ```
-VFS Hook @ VFS load site
+VFS Hook @ 0x84671B
     │
     ├─ 1. Buffer filename (dedup)
     ├─ 2. Ensure entry exists (stub with lastFileObj)
