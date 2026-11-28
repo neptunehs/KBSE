@@ -25,23 +25,36 @@ kb.exe → version.dll (proxy/kbse_core) → kbse/plugins/*.dll
 
 | Plugin | File | Status | Description |
 |--------|------|--------|-------------|
-| kbse_core | `kbse_core.cpp` | ✅ | Proxy DLL + centralized hook system + Lua function registration |
+| kbse_core | `kbse_core.cpp` | ✅ | Proxy DLL (`version.dll`) + centralized hook system core (`kbse.dll`) + Lua registration |
 | uiframework | `uiframework.cpp` | ✅ | Dynamic `.ui` file replacement via VFS inline hook |
 | moremoney | `moremoney.cpp` | ✅ | Fix money overflow bug |
 | battlespeed | `battlespeed.cpp` | ✅ | Speed control + auto-battle acceleration |
-| bigtbl | `bigtbl.cpp` | ✅ | Unit/spell/item overflow patch |
+| kbse_bigtbl | `kbse_bigtbl.cpp` | ✅ | Unit/spell/item overflow patch |
 | autohp | `autohp.cpp` | ✅ | Auto-HP plugin |
+| battleuichange | `battleuichange.cpp` | ✅ | Battle UI replacements |
+| kbse_crashlog | `kbse_crashlog.cpp` | ✅ | Crash / Lua dispatch diagnostics |
+| kbse_dump | `kbse_dump.cpp` | ✅ | Memory / state dump tooling |
+| kbse_iocache | `kbse_iocache.cpp` | ✅ | KFS central-directory cache |
+| kbse_saveguard | `kbse_saveguard.cpp` | ✅ | Save snapshot and rollback |
+| modelformframework | `modelformframework.cpp` | ✅ | Model / equipment data observation |
+| reserveutil | `reserveutil.cpp` | ✅ | Hero-window and reserve-slot capacity extension |
+| buttonframework | `buttonframework.cpp` | ✅ | Button to Lua/C++ routing via UI control events |
+| kbee_bigtbl | `kbee_bigtbl.cpp` | ✅ | Editor: hash-table expansion |
+| kbee_crashlog | `kbee_crashlog.cpp` | ✅ | Editor: crash logging |
+| kbee_hashtable_obs | `kbee_hashtable_obs.cpp` | ✅ | Editor: KV/ATOM insertion observer |
+| kbee_iocache | `kbee_iocache.cpp` | ✅ | Editor: KFS central-directory cache |
 
 ## Build
 
-Requires **Visual Studio 2022 Build Tools** (x86).
+Requires **Visual Studio 2022 Build Tools** (x86). `build_kbse.bat` lives at the repo root; it compiles the sources in `src\` and deploys to the game directory set by `GAME_DIR` in the script (default `D:\Kings Bounty Crossworlds`).
 
 ```
-build_kbse.bat          # builds all active plugins
+build_kbse.bat              # builds all active kb.exe plugins
 build_kbse.bat uiframework  # single target
+build_kbse.bat kbee_bigtbl  # editor plugin (named explicitly)
 ```
 
-Output: `version.dll` → game root, `*.dll` → `kbse\plugins\`.
+Output: `version.dll` + `kbse.dll` → game root, `*.dll` → `kbse\plugins\`, `kbee_*.dll` → `kbee\plugins\`.
 
 ## Quick Start: uiframework
 

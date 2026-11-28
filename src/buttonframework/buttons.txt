@@ -1,0 +1,147 @@
+# buttonframework — button name -> action router (KB:CW)
+#
+# One mapping per line:
+#   <control_name> = <type> : <target>
+#
+# type:
+#   lua   : <Lua global function name>  (immediate core CallLuaGlobal call by
+#                                        default, lua_direct=1 — verified working
+#                                        2026-09-20. lua_direct=0 in
+#                                        buttonframework.ini queues instead, for
+#                                        consumption via buttonframework.poll().)
+#                                        ⚠️ RUNS WITH **NO SCRIPT CONTEXT** — see the
+#                                        "WHAT IS A CONTEXT" block below before you
+#                                        bind a `lua` trigger to anything that touches
+#                                        a unit. Short version: ask first.
+#                                          if buttonframework.ctxunit() < 0 then
+#                                              return              -- no unit, do nothing
+#                                          end
+#                                        That costs nothing and replaces a modal
+#                                        dialog plus a crash dump.
+#   cxx   : <registered C++ handler>    (ButtonFramework_Register / built-in name)
+#   ui    : <registered form name>      (opened through the game's form factory)
+#   click : <control name>              (synthesize a click on that control in the
+#                                        SAME form the observed click came from;
+#                                        lets a plain button stand in for a
+#                                        context-requiring control like b_book,
+#                                        whose handler builds its own per-form
+#                                        context object on the spot)
+#   chat  : <uid>                       (open the engine chat with that uid —
+#                                        DECIMAL, e.g. 20090531 = the magic-book
+#                                        root chat. Self-contained: FindChatByUid
+#                                        -> chat_processing_c ctor -> "cht" naming
+#                                        -> chat form factory; speaker/owner = none,
+#                                        every step SEH-wrapped and logged)
+#
+# ── WHAT IS A "CONTEXT" HERE (read before binding a unit action) ───────────
+# There is no single context in this engine. There are four independent
+# mechanisms, and a trigger only ever supplies the one its callee happens to
+# ask for. Assuming "one context" is what produced the 2026-09-26 dead end.
+#
+#  1. SCRIPT ACTION CONTEXT — the attack framework's stack: array at fw+0x14C,
+#     count at fw+0x150, fw = *(DWORD*)(base+0x1BA3F24) + 0x14. Consumers: the
+#     entire `Attack.*` table and the cell_* helpers, which all read
+#     arr[count*4-4] and share a guard that MessageBoxW's "Can't use \"Attack\"
+#     function set" WITHOUT returning. Entries are 0x160-byte action contexts
+#     (ctor action_context_ctor_a / action_context_ctor_b -> action_context_ctor_shared): ctx+0x18 = arena script
+#     data, ctx+0x1C = the acting chesspiece, ctx+0x20 = the actor.
+#     WHO FILLS IT: only a real action wrapper (e.g. sub_467xxx) passes a real
+#     piece. A *named handler dispatch* (named_handler_dispatch — i.e. every handlers.txt
+#     event: formstate, game_load, map_enter, delay, ...) pushes one too, but it
+#     is built by action_context_ctor_b(0, locObj, 1, 0, 0) so ctx+0x1C == 0. => NO
+#     handlers.txt event can serve a unit operation, whichever key you bind.
+#     The `lua` trigger and the UI event pump push nothing at all: depth 0.
+#  2. FORM PROCESSING OBJECT — arg2 of the form factory form_factory. Consumers:
+#     the individual forms. Its contents are per-form and nothing generic can
+#     fabricate one (b_book builds a 0x9C-byte "boo" object inside book_form_builder).
+#     This is exactly what the `click` trigger delegates: let the game's own
+#     handler build the object it knows how to build.
+#  3. HANDLER ARGUMENT — arg4 of named_handler_dispatch is a refcounted STRING (built by
+#     string_concat_helper from the form's state text), not an object.
+#  4. UI SELECTION — which arena cell/unit the player picked. Not an engine
+#     "context", but the precondition for any unit operation.
+#
+# ── ASKING INSTEAD OF GUESSING ────────────────────────────────────────────
+#   buttonframework.ctxunit()  -> number. Acting unit id of the current script
+#                                 context, or -1 when there is none. Cheap, no
+#                                 logging. This is the guard a unit action wants.
+#   buttonframework.ctxprobe() -> number. Same value, and logs the whole
+#                                 framework state (fw / loc / inArena / arenaObj /
+#                                 arr / depth / ctx / o18,o20,o24 / unit /
+#                                 unitId) as ONE greppable kbse.log line:
+#                                     buttonframework: ctx tag=lua ok=1 ...
+#                                 Use it as the first statement of a
+#                                 handler-context function to record what the
+#                                 engine actually handed that handler.
+#   bf_probe = cxx : BF_CtxProbe does the same from a button, and the plugin
+#   itself samples the state on every PeekMessage tick (log on change + a 10 s
+#   heartbeat, gated by ctx_probe in buttonframework.ini), so kbse.log carries
+#   the context timeline whether or not any button was pressed.
+#
+# Records: docs/rotatebutton-handover.md §3 (mechanism, with the two
+# disassembly corrections) and docs/game-form-hooking.md.
+#
+# '#' starts a comment; blank lines are ignored.
+# Lines that do not match the format are skipped and logged (bad config never
+# crashes the game).
+#
+# Built-in handlers:
+bf_test = cxx : BF_TestHandler
+# Logs the script-context state (same line as buttonframework.ctxprobe()) and
+# does nothing else. Bind it to ANY button to sample the context at a click
+# without writing a line of Lua:
+#   bf_probe = cxx : BF_CtxProbe
+
+# --- test mappings (do not commit as-is; these are throwaway) ---
+# bf_tbtn is NOT an original game button: bf_testbtn.dll (test-only helper) injects
+# it into hero.ui via uiframework. This is the correct way to test the framework
+# (never bind an original game button like b_ok).
+#
+# Retarget by changing the type after '=' :
+#   bf_tbtn = cxx   : BF_TestHandler    (baseline: proves injected-button detection)
+#   bf_tbtn = ui    : options           (context-free form: renders fully)
+#   bf_tbtn = lua   : bf_lua_probe      (probe script, see below — default lua_direct=1)
+#   bf_tbtn = click : b_book            (synthesize a click on b_book in the SAME form)
+#   bf_tbtn = chat  : 20090531          (open the magic-book root chat by uid)
+#
+# The `lua` test target bf_lua_probe is defined by a session script dropped at
+#   sessions\red_sands\scripts\addon_bf_probe.lua
+# (scripts\*.lua are auto-loaded; the game has no script manifest). The script
+# just calls Game.kbse_log(...) — a pure-Lua function has NO on-screen output, so
+# a kbse.log line is the only way to confirm the lua trigger really ran:
+#     KBSE Core: Game.kbse_log(bf_lua_probe: lua trigger fired (tag=nil))
+#
+# NOTE on context: form_factory's arg1 is a real context object (refcounted processing
+# object), NOT free. Forms the game opens with arg1=0 (self-populating): options,
+# game_records, menu, casket, pet, bigmap, save_load, herwin, nwg, arena, game_credits.
+# Forms needing a context (arg1!=0): book, chat, dlg_delete, dlg_split, info_chesspiece,
+# army_info, retreat, ... Opening those with arg1=0 creates an EMPTY window (no crash).
+# To reach a context-requiring target, bind a plain button to `click : <control>` and let
+# the game's own handler allocate the context (e.g. b_book builds book's context in
+# book_form_builder's b_book branch). 'options' is the vanilla settings window — renders fully
+# without context (kept here as the `ui` reference mapping).
+bf_tbtn = chat : 20090531
+
+# --- rotatebutton: battle six-direction turn buttons ---
+# The b_turn_1..6 CONTROLS are injected by fileserve (mode B payloads in
+# fileserve\files\schemes\arena*.ui); the Lua TARGETS below are injected by
+# fileserve as the phantom sessions\<session>\scripts\rb_turn.lua (rule
+# fileserve\rotatebutton.txt). So this file only wires name -> function.
+# The dir mapping (which arrow means which hex direction) lives in rb_turn.lua.
+#
+# ⚠️ 2026-09-26: these are wired but DO NOT YET TURN. rb_turn.lua is currently a
+# context PROBE: it logs the framework state on every click and from the
+# formstate handler, and deliberately calls no Attack.* function. The turn is
+# blocked on "how do we name the acting unit" — see the WHAT IS A CONTEXT block
+# above and docs/rotatebutton-handover.md §3/§4.
+b_turn_1 = lua : rb_turn_1
+b_turn_2 = lua : rb_turn_2
+b_turn_3 = lua : rb_turn_3
+b_turn_4 = lua : rb_turn_4
+b_turn_5 = lua : rb_turn_5
+b_turn_6 = lua : rb_turn_6
+
+# Examples (uncomment to use):
+# b_ok    = lua : my_on_ok
+# b_kill  = cxx : MyManagers_OnKill
+# b_spec1 = ui  : dlg_chesspiece

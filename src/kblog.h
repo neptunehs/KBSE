@@ -137,8 +137,22 @@ inline const char* LogFileName() {
 
 // Legacy entry point kept so all existing plugins compile unchanged.
 // Writes to the host-correct log file (kbse.log / kbee.log).
+// Thread-safe: plugins call KBLog from background threads (heartbeat, hotkey
+// pollers) AND from game callback / detour contexts, so the shared static buf
+// and the FILE stream are serialized with a per-module CRITICAL_SECTION —
+// otherwise concurrent callers garble each other's lines. The lock is only
+// ever held inside this function; no crash handler calls KBLog, so there is no
+// deadlock path.
 inline void KBLog(const char* fmt, ...) {
     static char buf[4096];
+    static CRITICAL_SECTION s_lock;
+    static bool s_lockReady = [] {
+        InitializeCriticalSection(&s_lock);
+        return true;
+    }();
+    (void)s_lockReady;
+    EnterCriticalSection(&s_lock);
+
     va_list args;
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
@@ -155,4 +169,6 @@ inline void KBLog(const char* fmt, ...) {
             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
         fclose(f);
     }
+
+    LeaveCriticalSection(&s_lock);
 }

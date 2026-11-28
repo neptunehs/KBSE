@@ -20,22 +20,36 @@ text
 
 | 插件 | 文件名 | 状态 | 说明 |
 |------|--------|------|------|
-| kbse_core | `kbse_core.cpp` | ✅ | 代理 DLL + 集中式 Hook 系统 + lua函数注册 |
+| kbse_core | `kbse_core.cpp` | ✅ | 代理 DLL（`version.dll`）+ 核心 DLL（`kbse.dll`）+ Lua 函数注册 |
 | uiframework | `uiframework.cpp` | ✅ | 通过 VFS 内联 Hook 动态替换 `.ui` 文件 |
 | moremoney | `moremoney.cpp` | ✅ | 修复金额溢出bug |
 | battlespeed | `battlespeed.cpp` | ✅ | 速度控制+自动战斗加速 |
-| bigtbl | `bigtbl.cpp` | ✅ | 兵种/魔法/物品溢出补丁 |
+| kbse_bigtbl | `kbse_bigtbl.cpp` | ✅ | 兵种/魔法/物品溢出补丁 |
 | autohp | `autohp.cpp` | ✅ | 自动血量插件 |
+| battleuichange | `battleuichange.cpp` | ✅ | 战斗 UI 替换 |
+| kbse_crashlog | `kbse_crashlog.cpp` | ✅ | 崩溃 / Lua dispatch 诊断 |
+| kbse_dump | `kbse_dump.cpp` | ✅ | 内存 / 状态导出工具 |
+| kbse_iocache | `kbse_iocache.cpp` | ✅ | KFS 中央目录缓存 |
+| kbse_saveguard | `kbse_saveguard.cpp` | ✅ | 存档快照与回滚 |
+| modelformframework | `modelformframework.cpp` | ✅ | 模型 / 装备数据观测 |
+| reserveutil | `reserveutil.cpp` | ✅ | 英雄窗口与预备位容量扩展 |
+| buttonframework | `buttonframework.cpp` | ✅ | 通过 UI 控件事件将按钮路由到 Lua/C++ |
+| kbee_bigtbl | `kbee_bigtbl.cpp` | ✅ | 编辑器：哈希表扩容 |
+| kbee_crashlog | `kbee_crashlog.cpp` | ✅ | 编辑器：崩溃日志 |
+| kbee_hashtable_obs | `kbee_hashtable_obs.cpp` | ✅ | 编辑器：KV/ATOM 插入观察 |
+| kbee_iocache | `kbee_iocache.cpp` | ✅ | 编辑器：KFS 中央目录缓存 |
 
 ## 编译
 
-需要 **Visual Studio 2022 生成工具**（x86）。
-build_kbse.bat # 编译所有激活的插件
-build_kbse.bat uiframework # 编译指定插件
+需要 **Visual Studio 2022 生成工具**（x86）。`build_kbse.bat` 位于仓库根目录，编译 `src\` 下的源码，并部署到脚本里 `GAME_DIR` 指定的游戏目录（默认 `D:\Kings Bounty Crossworlds`）。
 
-text
+```
+build_kbse.bat              # 编译所有激活的 kb.exe 插件
+build_kbse.bat uiframework  # 编译指定插件
+build_kbse.bat kbee_bigtbl  # 编辑器插件（需点名）
+```
 
-输出：`version.dll` → 游戏根目录，`*.dll` → `kbse\plugins\`。
+输出：`version.dll` + `kbse.dll` → 游戏根目录，`*.dll` → `kbse\plugins\`，`kbee_*.dll` → `kbee\plugins\`。
 
 ## 快速开始：uiframework 示例
 

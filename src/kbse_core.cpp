@@ -13,15 +13,30 @@
 // version they were built/adapted for (KBSE_DLL_ADAPT_VERSION, exported via
 // KBSEPlugin_AdaptVersion); the core runs a unified startup version check
 // against this constant (see CheckPluginCoreVersion).
-#define KBSE_CORE_VERSION 16
+#define KBSE_CORE_VERSION 18
 
 // Interface to query the current kbse_core version at runtime.
 static UInt32 CoreGetCoreVersion() {
     return KBSE_CORE_VERSION;
 }
 
-static HMODULE g_realVersionDll = NULL;
 static HMODULE g_thisModule = NULL;
+
+// ── version.dll proxy layer ────────────────────────────────────────────────
+// The SAME object file builds two artifacts:
+//   * kbse.dll     — plain injected core (loader route), no export table;
+//   * version.dll  — the proxy core, loaded by the OS loader because the
+//                    host's LuaIDE.dll statically imports version.dll.
+// This block forwards the union of every Windows version.dll export set
+// (XP=12, Vista/7/8=16, Win10/11=17) to the REAL system DLL resolved from
+// GetSystemDirectoryA (32-bit process -> SysWOW64). An export missing in the
+// real DLL (e.g. GetFileVersionInfoByHandle on XP) degrades to "return 0".
+//
+// Coexistence (see the mutex guard below): when BOTH a version.dll proxy and
+// the loader-injected kbse.dll are present, the named-mutex guard picks the one
+// that owns init. The other instance stays inert for hooks/plugins, but still
+// runs DoForwardInit() so its exported fwd_* stubs resolve to the real DLL.
+static HMODULE g_realVersionDll = NULL;
 
 static void InitForwarders();
 static void DoForwardInit() {
@@ -34,6 +49,207 @@ static void DoForwardInit() {
     KBLog("KBSE Core: real version.dll at 0x%p", g_realVersionDll);
     if (!g_realVersionDll) return;
     InitForwarders();
+}
+
+// ---- Named-mutex double-load guard ---------------------------------------
+// Core is a plain DLL (kbse.dll) injected by kbse_loader.exe. If a second core
+// copy initialises in the same process (e.g. a leftover version.dll proxy next
+// to the new kbse.dll), only the FIRST runs the real init; the second logs and
+// bails out before installing hooks or scanning plugins. The secondary path
+// still calls DoForwardInit() (see above) so the forwarded exports keep working.
+//
+// Namespace: Local\ (per-session). A Global\ name is not needed — the guard
+// only ever covers one process/session — and it would let one user's running
+// game make a *different* user's core silently skip init on the same machine.
+//
+// SetLastError(0) first: CreateMutexA is only documented to set
+// ERROR_ALREADY_EXISTS on a real collision; the no-collision case is not
+// documented to clear a stale value, and LoadLibraryA (exactly how kbse.dll
+// arrives in the process) is measured to leave ERROR_ALREADY_EXISTS behind.
+static HANDLE g_coreMutex = NULL;
+static bool   g_coreSecondary = false;  // another core already owns init
+
+static bool AcquireCoreMutex() {
+    if (g_coreMutex || g_coreSecondary) return !g_coreSecondary;
+    SetLastError(0);
+    char name[128];
+    snprintf(name, sizeof(name), "Local\\KBSE_core_%s", kbse_host::VariantName());
+    g_coreMutex = CreateMutexA(NULL, FALSE, name);
+    if (g_coreMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        g_coreSecondary = true;
+        KBLog("KBSE Core: second core instance (%s) detected - skipping init", name);
+        return false;
+    }
+    return true;
+}
+
+// ── Build fingerprint + version-skew guard (KBSE_BUILD_ID) ─────────────────
+// The core source is built TWICE per release (version.dll proxy + kbse.dll
+// loader route) from this same file. Both must come from the same build run, so
+// both carry the same fingerprint of the core source set, injected by the build
+// script as /DKBSE_BUILD_ID=\"<fp>\".
+//
+// An install that updates only ONE of the two artifacts leaves two DIFFERENT
+// cores in the same process. The named mutex above makes only one of them
+// initialise -- but the stale one is still a latent hazard and the user
+// otherwise gets no signal at all. So: compare the sibling artifact's marker at
+// startup, and on a REAL mismatch tell the user to reinstall the latest
+// complete release, then exit.
+//
+// Deliberately NOT in DllMain: CreateFileA + MessageBox* are not loader-lock
+// safe. It runs on the lazy plugin-scan thread, which only the PRIMARY instance
+// ever starts -- the secondary instance returns from DllMain before that.
+#ifndef KBSE_BUILD_ID
+#define KBSE_BUILD_ID "dev"
+#endif
+
+// "KBSE_BUILD_ID:" + id -- kept in the image by the check below, and plainly
+// visible in the binary so an operator can see which build an artifact is.
+static const char kBuildIdMarker[] = "KBSE_BUILD_ID:" KBSE_BUILD_ID;
+static const char kBuildIdPrefix[] = "KBSE_BUILD_ID:";
+
+// A build id is a plain token (fingerprint hex, or the "dev" default).
+static bool IsBuildIdChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.';
+}
+
+// Copy the id following "KBSE_BUILD_ID:" in buf into out. The id ends at a NUL,
+// CR/LF or a quote and must be a plain token. False when no marker carrying a
+// plausible id is present.
+//
+// Must NOT stop at the FIRST prefix occurrence. The same translation unit also
+// embeds the bare prefix literal ("KBSE_BUILD_ID:") and the log format strings
+// ("KBSE_BUILD_ID:%s -> ..."), and .rdata order decides which of them the byte
+// scan meets first. Taking the first hit would let an id-less prefix read as
+// "no build id", or a format string read as a different id -- either way a
+// mismatch + ExitProcess(1) on a perfectly consistent install. Skip every
+// unusable hit and keep scanning for the real marker.
+static bool ExtractBuildId(const char* buf, DWORD size, char* out, DWORD outSize) {
+    out[0] = 0;
+    const DWORD prefixLen = (DWORD)(sizeof(kBuildIdPrefix) - 1);
+    if (!buf || size <= prefixLen) return false;
+    for (DWORD i = 0; i + prefixLen < size; i++) {
+        if (memcmp(buf + i, kBuildIdPrefix, prefixLen) != 0) continue;
+        DWORD j = i + prefixLen;
+        DWORD n = 0;
+        bool ok = true;
+        for (;;) {
+            if (j >= size) { ok = false; break; }        // ran off the buffer
+            char c = buf[j];
+            if (c == 0 || c == '\r' || c == '\n' || c == '"') break;  // terminator
+            if (!IsBuildIdChar(c)) { ok = false; break; }             // e.g. "%s -> ..."
+            if (n + 1 >= outSize) { ok = false; break; }              // too long to be an id
+            out[n++] = c;
+            j++;
+        }
+        if (ok && n > 0) { out[n] = 0; return true; }
+        out[0] = 0;   // unusable hit -> keep scanning
+    }
+    return false;
+}
+
+// Bounded, allocation-free scan of the sibling artifact for its marker. Reads
+// in 16 KB chunks, carrying over the last (prefixLen-1) bytes so a marker
+// straddling a chunk boundary is still found.
+static bool ReadSiblingBuildId(const char* path, char* out, DWORD outSize) {
+    out[0] = 0;
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    __try {
+        const DWORD kChunk = 16 * 1024;
+        const DWORD kKeep  = (DWORD)(sizeof(kBuildIdPrefix) - 1);
+        char buf[kChunk + 32];
+        DWORD carry = 0;
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(h, buf + carry, kChunk, &got, NULL) || got == 0) break;
+            DWORD avail = carry + got;
+            if (ExtractBuildId(buf, avail, out, outSize)) { found = true; break; }
+            DWORD keep = avail < kKeep ? avail : kKeep;
+            memmove(buf, buf + avail - keep, keep);
+            carry = keep;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+        out[0] = 0;
+    }
+    CloseHandle(h);
+    return found;
+}
+
+static void ReportCoreBuildSkew(const char* sibLeaf, const char* sibId) {
+    // Log FIRST: the log line must survive even if the box cannot be shown or
+    // the user dismisses it without reading.
+    if (sibId && sibId[0])
+        KBLog("KBSE Core: BUILD SKEW - own %s, sibling %s has KBSE_BUILD_ID:%s -> exiting",
+              kBuildIdMarker, sibLeaf, sibId);
+    else
+        KBLog("KBSE Core: BUILD SKEW - own %s, sibling %s has no build id (older build) -> exiting",
+              kBuildIdMarker, sibLeaf);
+
+    // Wide string so the Chinese text renders correctly in EVERY core copy: the
+    // CW build compiles narrow literals to the system ACP (GBK), while the
+    // WotN / DarkSide builds are compiled with /utf-8 -- an L"" literal is
+    // converted to UTF-16 in both cases, so the wide API is what makes the
+    // message and the title display correctly regardless of the build flag.
+    wchar_t msg[1024];
+    swprintf(msg, 1024,
+        L"KBSE component version mismatch / KBSE 组件版本不一致\n\n"
+        L"loaded now / 当前加载 : %hs\n"
+        L"%hs : KBSE_BUILD_ID:%hs\n\n"
+        L"version.dll and kbse.dll must come from the same complete release.\n"
+        L"version.dll 与 kbse.dll 必须来自同一次发布的完整安装包。\n"
+        L"Please reinstall the latest COMPLETE version and remove any leftover older copy.\n"
+        L"请重新安装最新完整版本，并删除残留的旧文件。\n\n"
+        L"The game will now exit. / 游戏将退出。",
+        kBuildIdMarker, sibLeaf, (sibId && sibId[0]) ? sibId : "(none - older build)");
+
+    MessageBoxW(NULL, msg, L"KBSE - Please update to the latest complete build / 请更新到最新完整版本",
+                MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    ExitProcess(1);
+}
+
+// Own leaf that is neither kbse.dll nor version.dll -> not a dual-artifact
+// install -> skip. Sibling absent -> single-route install (the normal case,
+// and the rename-to-disable case) -> OK. Sibling present but unreadable / with
+// no marker -> a build predating the guard, i.e. by definition a different
+// build -> mismatch.
+static void CheckCoreBuildSkew() {
+    char ownPath[MAX_PATH];
+    ownPath[0] = 0;
+    if (!GetModuleFileNameA(g_thisModule, ownPath, MAX_PATH) || !ownPath[0]) return;
+    const char* ownLeaf = strrchr(ownPath, '\\');
+    ownLeaf = ownLeaf ? ownLeaf + 1 : ownPath;
+
+    const char* sibLeaf = NULL;
+    if (_stricmp(ownLeaf, "kbse.dll") == 0)         sibLeaf = "version.dll";
+    else if (_stricmp(ownLeaf, "version.dll") == 0) sibLeaf = "kbse.dll";
+    if (!sibLeaf) return;
+
+    char sibPath[MAX_PATH];
+    snprintf(sibPath, sizeof(sibPath), "%s", ownPath);
+    char* slash = strrchr(sibPath, '\\');
+    if (slash) *slash = 0;
+    size_t base = strlen(sibPath);
+    if (base + 1 + strlen(sibLeaf) + 1 > sizeof(sibPath)) return;
+    snprintf(sibPath + base, sizeof(sibPath) - base, "\\%s", sibLeaf);
+
+    DWORD attrs = GetFileAttributesA(sibPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    char sibId[128];
+    if (!ReadSiblingBuildId(sibPath, sibId, sizeof(sibId))) {
+        ReportCoreBuildSkew(sibLeaf, "");
+        return;
+    }
+
+    const char* ownId = kBuildIdMarker + (sizeof(kBuildIdPrefix) - 1);
+    if (strcmp(ownId, sibId) != 0)
+        ReportCoreBuildSkew(sibLeaf, sibId);
 }
 
 // ── Centralized hook system ────────────────────────────────────────────────
@@ -3612,6 +3828,39 @@ static bool CheckPluginCoreVersion(HMODULE hPlugin, const char* dllName) {
 static bool g_pluginsScanned = false;
 static HMODULE g_pluginHandles[64];
 static int g_pluginCount = 0;
+// v18 UI control event callback — the frame-vtable hook is not implemented in
+// this publish source drop (it ships for reference); expose the member as a
+// stub that refuses registration.
+static bool RegisterUiControlEventCallbackStub(KBSE_UiControlEvent_Callback callback) {
+    (void)callback;
+    return false;
+}
+
+// v18 CallLuaGlobal — not implemented in this publish source drop (reference
+// only); expose the member as a stub returning 0.
+static int CallLuaGlobalStub(const char* name) {
+    (void)name;
+    return 0;
+}
+
+// v19 directory-enumeration hooks — not implemented in this publish source
+// drop. Expose stubs that refuse registration; Real* accessors stay NULL.
+static bool RegisterFindFirstFileWCallbackStub(KBSE_FindFirstFileW_Callback callback) {
+    (void)callback; return false;
+}
+static bool RegisterFindFirstFileACallbackStub(KBSE_FindFirstFileA_Callback callback) {
+    (void)callback; return false;
+}
+static bool RegisterGetFileAttributesWCallbackStub(KBSE_GetFileAttributesW_Callback callback) {
+    (void)callback; return false;
+}
+static bool RegisterGetFileAttributesACallbackStub(KBSE_GetFileAttributesA_Callback callback) {
+    (void)callback; return false;
+}
+static bool RegisterGetFileSizeCallbackStub(KBSE_GetFileSize_Callback callback) {
+    (void)callback; return false;
+}
+
 void ScanAndLoadPlugins() {
     // v8.1 canary diagnostics: fill the sentinel region ONCE at startup (before
     // any plugin code runs). GetLuaRegCrashState scans it at crash time.
@@ -3665,12 +3914,30 @@ void ScanAndLoadPlugins() {
         if (loadFn) {
             static KBSEInterface intfc;
             ZeroMemory(&intfc, sizeof(intfc));
-            intfc.kbseVersion = 16;   // v16: GetCoreVersion interface + unified core-version check
+            intfc.kbseVersion = 18;   // v18: UI control event callback (stub in publish drop)
             intfc.runtimeVersion = 1;
             intfc.QueryInterface = NULL;
             intfc.GetPluginHandle = NULL;
             // v16: current kbse_core version query
             intfc.GetCoreVersion = CoreGetCoreVersion;
+
+            // v18: UI control event callback — stub in the publish source drop.
+            intfc.RegisterUiControlEventCallback = RegisterUiControlEventCallbackStub;
+            intfc.CallLuaGlobal = CallLuaGlobalStub;
+            // v19: directory-enumeration hooks — stubbed in the publish drop.
+            intfc.RegisterFindFirstFileWCallback = RegisterFindFirstFileWCallbackStub;
+            intfc.RegisterFindFirstFileACallback = RegisterFindFirstFileACallbackStub;
+            intfc.RegisterGetFileAttributesWCallback = RegisterGetFileAttributesWCallbackStub;
+            intfc.RegisterGetFileAttributesACallback = RegisterGetFileAttributesACallbackStub;
+            intfc.RealFindFirstFileW = NULL;
+            intfc.RealFindFirstFileA = NULL;
+            intfc.RealFindNextFileW = NULL;
+            intfc.RealFindNextFileA = NULL;
+            intfc.RealFindClose = NULL;
+            intfc.RealGetFileAttributesW = NULL;
+            intfc.RealGetFileAttributesA = NULL;
+            intfc.RegisterGetFileSizeCallback = RegisterGetFileSizeCallbackStub;
+            intfc.RealGetFileSize = NULL;
             intfc.RegisterCreateFileWCallback = RegisterCreateFileWCallback;
             intfc.RegisterGetTickCountCallback = RegisterGetTickCountCallback;
             intfc.RegisterGetTickCount64Callback = RegisterGetTickCount64Callback;
@@ -3787,6 +4054,13 @@ static void EnsurePluginsScanned() {
 }
 
 static DWORD WINAPI LazyPluginScanThread(LPVOID) {
+    // Version-skew guard first: only the primary instance reaches this thread,
+    // and it must refuse to run a half-updated install (version.dll and
+    // kbse.dll from different builds) before any plugin/hook work happens.
+    // Belt-and-braces on "primary only": AcquireCoreMutex() is a fast true in
+    // the owner and false in a secondary instance.
+    if (!AcquireCoreMutex()) return 0;
+    CheckCoreBuildSkew();
     Sleep(100);
     EnsurePluginsScanned();
     // Install the handler dispatch hook from a background thread (NOT DllMain):
@@ -3812,8 +4086,17 @@ BOOL WINAPI DllMain(HINSTANCE hModule, DWORD reason, LPVOID) {
             GetModuleFileNameA(hModule, dir, MAX_PATH);
             char* p = strrchr(dir, '\\');
             if (p) { *p = 0; SetCurrentDirectoryA(dir); }
-            DeleteFileA(kbse_host::LogFileName());   // kbse.log or kbee.log
         }
+        // Double-load guard runs BEFORE the log is cleared so a second instance
+        // appends its notice to the first instance's log instead of wiping it.
+        if (!AcquireCoreMutex()) {
+            // Secondary instance. It must stay inert for hooks/plugins, but its
+            // exported fwd_* stubs still have to forward to the real system
+            // version.dll so the game's static import resolves.
+            DoForwardInit();
+            return TRUE;
+        }
+        DeleteFileA(kbse_host::LogFileName());   // kbse.log or kbee.log
         KBLog("KBSE Core v1.0 loaded");
         DoForwardInit();
         InstallCoreDeferredInject();
@@ -3823,12 +4106,16 @@ BOOL WINAPI DllMain(HINSTANCE hModule, DWORD reason, LPVOID) {
     } else if (reason == DLL_PROCESS_DETACH) {
         for (int i = 0; i < g_pluginCount; i++)
             if (g_pluginHandles[i]) FreeLibrary(g_pluginHandles[i]);
-        if (g_realVersionDll) FreeLibrary(g_realVersionDll);
+        if (g_coreMutex) { CloseHandle(g_coreMutex); g_coreMutex = NULL; }
+        if (g_realVersionDll) { FreeLibrary(g_realVersionDll); g_realVersionDll = NULL; }
     }
     return TRUE;
 }
 
 // ── version.dll forwarders ─────────────────────────────────────────────────
+// Each fwd_* is an exported naked stub: if the real function resolved it does
+// an absolute jmp (saving a call frame); if GetProcAddress failed (older system
+// DLL lacks the export) it returns 0 with the correct stdcall stack cleanup.
 #define FORWARDER(name) \
 FARPROC g_pfn_##name = NULL; \
 extern "C" void __declspec(naked) fwd_##name()
@@ -3921,6 +4208,7 @@ FORWARDER(GetFileVersionInfoSizeExW) {
         ret 12
     }
 }
+// XP-only export; absent on modern system DLLs -> stub degrades to 0.
 FORWARDER(GetFileVersionInfoByHandle) {
     __asm {
         mov eax, [g_pfn_GetFileVersionInfoByHandle]

@@ -252,6 +252,43 @@ typedef void (*KBSE_DeleteFileA_Callback)(LPCSTR lpFileName);
 typedef void (*KBSE_MoveFileA_Callback)(
     LPCSTR lpExistingFileName, LPCSTR lpNewFileName, BOOL result);
 
+// ── UI control event callback (v18+) ──────────────────────────────────────
+// Fired when the game dispatches a control event through a form frame's
+// handle_event (frame vtable slot +0x58). eventCode 0xC = click; frame is the
+// form frame object the event was dispatched in (valid only during the call);
+// controlName is the .ui gui_object_name (valid only during the call). Core owns
+// the hook; plugins only register callbacks.
+typedef void (*KBSE_UiControlEvent_Callback)(void* frame, int eventCode, const char* controlName);
+
+// ── Directory enumeration hooks (v19) ─────────────────────────────────────
+// The engine builds its resource list by recursively enumerating directories
+// with FindFirstFileW/A (loose files). A plugin registers these to inject
+// synthetic directory entries, which it then serves via the CreateFileW/A
+// callbacks. The core owns the hooks; plugins never hook Win32 themselves.
+//
+// FindFirstFileW/A — PRE-hook, synthetic entry injection. The callback fills
+//   outEntries[0..maxEntries-1] with entries it wants to ADD for this path and
+//   returns how many it wrote (0..maxEntries). Callbacks run in registration
+//   order and the entries they return are concatenated. Core then owns the
+//   enumeration handle: FindNextFileW/A serves the real entries first, then the
+//   synthetic ones, and FindClose frees the slot — the plugin never sees a
+//   handle. return 0 → no synthetic entries; core passes through to the real
+//   function.
+// GetFileAttributesW/A — PRE-hook, optional full intercept:
+//   return true + set *outAttributes → core returns *outAttributes directly
+//   (use this to make a synthetic directory/file "exist").
+#define KBSE_FIND_MAX_SYNTH 64
+typedef int  (*KBSE_FindFirstFileW_Callback)(LPCWSTR lpFileName, LPWIN32_FIND_DATAW outEntries, int maxEntries);
+typedef int  (*KBSE_FindFirstFileA_Callback)(LPCSTR  lpFileName, LPWIN32_FIND_DATAA outEntries, int maxEntries);
+typedef bool (*KBSE_GetFileAttributesW_Callback)(LPCWSTR lpFileName, DWORD* outAttributes);
+typedef bool (*KBSE_GetFileAttributesA_Callback)(LPCSTR  lpFileName, DWORD* outAttributes);
+// GetFileSize — override the reported size of a served/synthetic handle.
+//   realSizeLow/realSizeHigh = what the real GetFileSize returned. Return true
+//   + set *outSizeLow/*outSizeHigh to override (needed when a plugin serves
+//   content whose logical length differs from the backing file's on-disk size).
+typedef bool (*KBSE_GetFileSize_Callback)(HANDLE hFile, DWORD realSizeLow, DWORD realSizeHigh,
+                                          DWORD* outSizeLow, DWORD* outSizeHigh);
+
 struct KBSEInterface {
     UInt32  kbseVersion;
     UInt32  runtimeVersion;
@@ -458,6 +495,41 @@ struct KBSEInterface {
     // do NOT need to call this. Appended at the END of the struct — interface
     // is append-only.
     UInt32 (* GetCoreVersion)(void);
+
+    // ── UI control event callback (v18+) ───────────────────────────────────
+    // Core installs the hook; plugins register one callback. Appended at the
+    // END of the struct — the interface is append-only.
+    bool (* RegisterUiControlEventCallback)(KBSE_UiControlEvent_Callback callback);
+
+    // ── Call a Lua global by name (v18+) ───────────────────────────────────
+    // Call a Lua global function by name (no arguments, no return). Core owns all
+    // Lua VM interaction. Returns 1 if the function existed and was invoked,
+    // 0 on: null name / VM not ready / not a function / SEH fault. Appended at
+    // the END of the struct — the interface is append-only.
+    int (* CallLuaGlobal)(const char* name);
+
+    // ── Directory enumeration hooks (v19+) ─────────────────────────────────
+    // Core owns the FindFirstFileW/A + FindNextFileW/A + GetFileAttributesW/A
+    // hooks AND the enumeration-handle lifetime (append-only; variant cores
+    // stub these). Zero callbacks = exact pass-through.
+    bool (* RegisterFindFirstFileWCallback)(KBSE_FindFirstFileW_Callback callback);
+    bool (* RegisterFindFirstFileACallback)(KBSE_FindFirstFileA_Callback callback);
+    bool (* RegisterGetFileAttributesWCallback)(KBSE_GetFileAttributesW_Callback callback);
+    bool (* RegisterGetFileAttributesACallback)(KBSE_GetFileAttributesA_Callback callback);
+    // Real accessors (trampolines; bypass all callbacks). RealFindClose closes a
+    // real enumeration handle; a core pseudo-handle must NOT be passed to it.
+    HANDLE (WINAPI *RealFindFirstFileW)(LPCWSTR, LPWIN32_FIND_DATAW);
+    HANDLE (WINAPI *RealFindFirstFileA)(LPCSTR,  LPWIN32_FIND_DATAA);
+    BOOL   (WINAPI *RealFindNextFileW)(HANDLE, LPWIN32_FIND_DATAW);
+    BOOL   (WINAPI *RealFindNextFileA)(HANDLE, LPWIN32_FIND_DATAA);
+    BOOL   (WINAPI *RealFindClose)(HANDLE);
+    DWORD  (WINAPI *RealGetFileAttributesW)(LPCWSTR);
+    DWORD  (WINAPI *RealGetFileAttributesA)(LPCSTR);
+    // ── GetFileSize override (v19+) ────────────────────────────────────────
+    // Core owns the GetFileSize hook; a plugin serving a synthetic handle whose
+    // logical length differs from the backing file's on-disk size registers here.
+    bool  (*RegisterGetFileSizeCallback)(KBSE_GetFileSize_Callback callback);
+    DWORD (WINAPI *RealGetFileSize)(HANDLE, LPDWORD);
 };
 
 struct PluginInfo {
