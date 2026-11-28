@@ -13,7 +13,7 @@
 // version they were built/adapted for (KBSE_DLL_ADAPT_VERSION, exported via
 // KBSEPlugin_AdaptVersion); the core runs a unified startup version check
 // against this constant (see CheckPluginCoreVersion).
-#define KBSE_CORE_VERSION 18
+#define KBSE_CORE_VERSION 19
 
 // Interface to query the current kbse_core version at runtime.
 static UInt32 CoreGetCoreVersion() {
@@ -25,17 +25,20 @@ static HMODULE g_thisModule = NULL;
 // ── version.dll proxy layer ────────────────────────────────────────────────
 // The SAME object file builds two artifacts:
 //   * kbse.dll     — plain injected core (loader route), no export table;
-//   * version.dll  — the proxy core, loaded by the OS loader because the
-//                    host's LuaIDE.dll statically imports version.dll.
+//   * version.dll  — the proxy core, loaded by the OS loader because LuaIDE.dll
+//                    statically imports version.dll (present in all 3 hosts).
 // This block forwards the union of every Windows version.dll export set
 // (XP=12, Vista/7/8=16, Win10/11=17) to the REAL system DLL resolved from
 // GetSystemDirectoryA (32-bit process -> SysWOW64). An export missing in the
-// real DLL (e.g. GetFileVersionInfoByHandle on XP) degrades to "return 0".
+// real DLL (e.g. GetFileVersionInfoByHandle on XP) degrades to "return 0"
+// instead of crashing.
 //
 // Coexistence (see the mutex guard below): when BOTH a version.dll proxy and
 // the loader-injected kbse.dll are present, the named-mutex guard picks the one
 // that owns init. The other instance stays inert for hooks/plugins, but still
-// runs DoForwardInit() so its exported fwd_* stubs resolve to the real DLL.
+// runs DoForwardInit() so its exported fwd_* stubs resolve to the real DLL —
+// otherwise the game's static import of version.dll would call a zero stub and
+// import resolution would break.
 static HMODULE g_realVersionDll = NULL;
 
 static void InitForwarders();
@@ -84,10 +87,10 @@ static bool AcquireCoreMutex() {
 }
 
 // ── Build fingerprint + version-skew guard (KBSE_BUILD_ID) ─────────────────
-// The core source is built TWICE per release (version.dll proxy + kbse.dll
-// loader route) from this same file. Both must come from the same build run, so
-// both carry the same fingerprint of the core source set, injected by the build
-// script as /DKBSE_BUILD_ID=\"<fp>\".
+// kbse_core.cpp is built TWICE per release (version.dll proxy + kbse.dll loader
+// route) from this same source. Both must come from the same build run, so both
+// carry the same fingerprint of the core source set, injected by the build
+// script as /DKBSE_BUILD_ID=\"<fp>\" (see build_kbse.bat :compute_fp).
 //
 // An install that updates only ONE of the two artifacts leaves two DIFFERENT
 // cores in the same process. The named mutex above makes only one of them
@@ -149,9 +152,9 @@ static bool ExtractBuildId(const char* buf, DWORD size, char* out, DWORD outSize
     return false;
 }
 
-// Bounded, allocation-free scan of the sibling artifact for its marker. Reads
-// in 16 KB chunks, carrying over the last (prefixLen-1) bytes so a marker
-// straddling a chunk boundary is still found.
+// Bounded, allocation-free scan of the sibling artifact (~190 KB) for its
+// marker. Reads in 16 KB chunks, carrying over the last (prefixLen-1) bytes so
+// a marker straddling a chunk boundary is still found.
 static bool ReadSiblingBuildId(const char* path, char* out, DWORD outSize) {
     out[0] = 0;
     HANDLE h = CreateFileA(path, GENERIC_READ,
@@ -198,17 +201,17 @@ static void ReportCoreBuildSkew(const char* sibLeaf, const char* sibId) {
     // message and the title display correctly regardless of the build flag.
     wchar_t msg[1024];
     swprintf(msg, 1024,
-        L"KBSE component version mismatch / KBSE 组件版本不一致\n\n"
-        L"loaded now / 当前加载 : %hs\n"
+        L"KBSE 组件版本不一致 / KBSE component version mismatch\n\n"
+        L"当前加载 / loaded now : %hs\n"
         L"%hs : KBSE_BUILD_ID:%hs\n\n"
-        L"version.dll and kbse.dll must come from the same complete release.\n"
         L"version.dll 与 kbse.dll 必须来自同一次发布的完整安装包。\n"
-        L"Please reinstall the latest COMPLETE version and remove any leftover older copy.\n"
         L"请重新安装最新完整版本，并删除残留的旧文件。\n\n"
-        L"The game will now exit. / 游戏将退出。",
+        L"version.dll and kbse.dll must come from the same complete release.\n"
+        L"Please reinstall the latest COMPLETE version and remove any leftover older copy.\n\n"
+        L"游戏将退出 / The game will now exit.",
         kBuildIdMarker, sibLeaf, (sibId && sibId[0]) ? sibId : "(none - older build)");
 
-    MessageBoxW(NULL, msg, L"KBSE - Please update to the latest complete build / 请更新到最新完整版本",
+    MessageBoxW(NULL, msg, L"KBSE - 请更新到最新完整版本 / Please update to the latest complete build",
                 MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     ExitProcess(1);
 }
@@ -357,8 +360,12 @@ static bool InstallGetTickCountHook() {
     if (!hK32) return false;
     void* addr = GetProcAddress(hK32, "GetTickCount");
     if (!addr) return false;
-    if (!g_hookGTC.Install((DWORD)addr, HookedGetTickCount)) return false;
-    RealGetTickCountFn = (GetTickCount_t)g_hookGTC.trampoline;
+    // rule 9: outTrampoline publishes the trampoline into RealGetTickCountFn
+    // before the E9 JMP lands (HookHelpers::Install writes the out-param just
+    // before patching; no failure path follows it), closing the call-[NULL]
+    // startup race. Non-NULL global <=> installed (idempotence gate above).
+    if (!g_hookGTC.Install((DWORD)addr, HookedGetTickCount,
+            (DWORD*)&RealGetTickCountFn)) return false;
     KBLog("KBSE Core: GetTickCount hook installed");
     return true;
 }
@@ -390,8 +397,12 @@ static bool InstallGetTickCount64Hook() {
     if (!hK32) return false;
     void* addr = GetProcAddress(hK32, "GetTickCount64");
     if (!addr) return false;
-    if (!g_hookGTC64.Install((DWORD)addr, HookedGetTickCount64)) return false;
-    RealGetTickCount64Fn = (GetTickCount64_t)g_hookGTC64.trampoline;
+    // rule 9: outTrampoline publishes the trampoline into RealGetTickCount64Fn
+    // before the E9 JMP lands (HookHelpers::Install writes the out-param just
+    // before patching; no failure path follows it), closing the call-[NULL]
+    // startup race. Non-NULL global <=> installed (idempotence gate above).
+    if (!g_hookGTC64.Install((DWORD)addr, HookedGetTickCount64,
+            (DWORD*)&RealGetTickCount64Fn)) return false;
     KBLog("KBSE Core: GetTickCount64 hook installed");
     return true;
 }
@@ -424,8 +435,12 @@ static bool InstalltimeGetTimeHook() {
     if (!hWmm) return false;
     void* addr = GetProcAddress(hWmm, "timeGetTime");
     if (!addr) return false;
-    if (!g_hookTGT.Install((DWORD)addr, HookedtimeGetTime)) return false;
-    RealtimeGetTimeFn = (timeGetTime_t)g_hookTGT.trampoline;
+    // rule 9: outTrampoline publishes the trampoline into RealtimeGetTimeFn
+    // before the E9 JMP lands (HookHelpers::Install writes the out-param just
+    // before patching; no failure path follows it), closing the call-[NULL]
+    // startup race. Non-NULL global <=> installed (idempotence gate above).
+    if (!g_hookTGT.Install((DWORD)addr, HookedtimeGetTime,
+            (DWORD*)&RealtimeGetTimeFn)) return false;
     KBLog("KBSE Core: timeGetTime hook installed");
     return true;
 }
@@ -462,8 +477,12 @@ static bool InstallQueryPerformanceCounterHook() {
     if (!hK32) return false;
     void* addr = GetProcAddress(hK32, "QueryPerformanceCounter");
     if (!addr) return false;
-    if (!g_hookQPC.Install((DWORD)addr, HookedQueryPerformanceCounter)) return false;
-    RealQueryPerformanceCounterFn = (QueryPerformanceCounter_t)g_hookQPC.trampoline;
+    // rule 9: outTrampoline publishes the trampoline into
+    // RealQueryPerformanceCounterFn before the E9 JMP lands (HookHelpers::Install
+    // writes the out-param just before patching; no failure path follows it),
+    // closing the call-[NULL] startup race. Non-NULL global <=> installed.
+    if (!g_hookQPC.Install((DWORD)addr, HookedQueryPerformanceCounter,
+            (DWORD*)&RealQueryPerformanceCounterFn)) return false;
     KBLog("KBSE Core: QueryPerformanceCounter hook installed");
     return true;
 }
@@ -536,6 +555,539 @@ static bool RegisterCreateFileACallback(KBSE_CreateFileA_Callback callback) {
     g_createFileACallbacks[g_createFileACallbackCount++] = callback;
     KBLog("KBSE Core: CreateFileA callback registered (total=%d)", g_createFileACallbackCount);
     return true;
+}
+
+// ── Directory enumeration hooks (v19+) ────────────────────────────────────
+// FindFirstFileW/A + FindNextFileW/A + FindClose (all core-owned; only
+// FindFirstFile takes a plugin callback) + GetFileAttributesW/A. Same
+// centralized pattern as CreateFileW: core owns ONE hook per API and plugins
+// register callbacks (plugins never hook Win32). With ZERO callbacks the family
+// is inert — core installs nothing until the first callback is registered, and
+// every hooked entry point short-circuits to its trampoline.
+//
+// Why: the engine builds its resource list by recursively enumerating
+// directories (loose files). A plugin's FindFirstFile callback returns synthetic
+// entries to ADD for a path; the CORE then owns the enumeration handle and
+// APPENDS those synthetic entries after the directory's real entries (real ones
+// come first so none is ever lost). FindClose frees the slot. The plugin never
+// sees a handle and never hooks FindNextFile/FindClose; a synthetic entry's bytes
+// are served through the existing CreateFileW/A hooks.
+//
+// GetFileAttributesW/A is a PRE-hook: a callback may make a synthetic path
+// "exist" (the engine stats entries it discovered by enumeration).
+//
+// Caller contract for FindFirstFileW/A: when the real directory exists,
+// lpFindFileData holds its first real entry; otherwise it holds synthetic entry
+// 0. Either way the returned value may be a core pseudo-handle — never pass it
+// to a real Win32 call. FindNextFile/FindClose are hooked, so both the game and
+// plugins use them normally.
+
+#define KBSE_ENUM_MAX KBSE_FIND_MAX_SYNTH
+// Pseudo-handle tags. Real kernel handles are small multiples of 4, so
+// 0x4B534500 ('KSE\0') / 0x4B534600 cannot collide with one. Low byte = slot.
+#define KBSE_ENUM_TAG_W 0x4B534500u
+#define KBSE_ENUM_TAG_A 0x4B534600u
+
+struct SynthEnum {
+    HANDLE hReal;        // real handle still being drained (FindNextFile)
+    BOOL   realValid;    // hReal is valid and not yet exhausted
+    int    count;        // synthetic entries stored in e
+    int    idx;          // next synthetic entry to serve (count==0 → unused)
+    BOOL   used;         // slot in use
+    union {
+        WIN32_FIND_DATAW w[KBSE_ENUM_MAX];
+        WIN32_FIND_DATAA a[KBSE_ENUM_MAX];
+    } e;
+};
+static SynthEnum g_synthW[KBSE_ENUM_MAX];
+static SynthEnum g_synthA[KBSE_ENUM_MAX];
+static bool g_synthOverflowWarnedW = false;
+static bool g_synthOverflowWarnedA = false;
+
+static HANDLE SynthHandleW(int slot) { return (HANDLE)(KBSE_ENUM_TAG_W | (DWORD)slot); }
+static HANDLE SynthHandleA(int slot) { return (HANDLE)(KBSE_ENUM_TAG_A | (DWORD)slot); }
+
+// Atomically claim a free slot. The old scan-then-`used = TRUE` form was a race:
+// two threads enumerating concurrently could both pick the same index and then
+// overwrite each other's entries. The CAS is the claim; the caller fills the
+// remaining fields afterwards (no other thread can hold that handle yet).
+static int ClaimSynthSlot(SynthEnum* tbl) {
+    for (int i = 0; i < KBSE_ENUM_MAX; i++) {
+        if (InterlockedCompareExchange((LONG*)&tbl[i].used, TRUE, FALSE) == FALSE)
+            return i;
+    }
+    return -1;
+}
+static void FreeSynthSlot(SynthEnum* tbl, int slot) {
+    if (slot < 0 || slot >= KBSE_ENUM_MAX) return;
+    // Clear the slot body BEFORE releasing it, so a stale handle still mapping
+    // to this index (a double FindClose) observes an empty slot instead of a
+    // live enumeration's fields.
+    tbl[slot].hReal = INVALID_HANDLE_VALUE;
+    tbl[slot].realValid = FALSE;
+    tbl[slot].count = 0;
+    tbl[slot].idx = 0;
+    InterlockedExchange((LONG*)&tbl[slot].used, FALSE);
+}
+static bool SynthSlotFromHandleW(HANDLE h, int* outSlot) {
+    DWORD v = (DWORD)h;
+    if ((v & 0xFFFFFF00u) != KBSE_ENUM_TAG_W) return false;
+    int slot = (int)(v & 0xFFu);
+    if (slot >= KBSE_ENUM_MAX || !g_synthW[slot].used) return false;
+    *outSlot = slot;
+    return true;
+}
+static bool SynthSlotFromHandleA(HANDLE h, int* outSlot) {
+    DWORD v = (DWORD)h;
+    if ((v & 0xFFFFFF00u) != KBSE_ENUM_TAG_A) return false;
+    int slot = (int)(v & 0xFFu);
+    if (slot >= KBSE_ENUM_MAX || !g_synthA[slot].used) return false;
+    *outSlot = slot;
+    return true;
+}
+
+// FindClose is shared by both families, so it is hooked exactly once.
+static Hook g_hookFindClose;
+typedef BOOL (WINAPI *FindClose_t)(HANDLE);
+static FindClose_t RealFindClose = NULL;
+static bool g_closeHooked = false;
+
+static BOOL WINAPI HookedFindClose(HANDLE hFindFile) {
+    int slot;
+    if (SynthSlotFromHandleW(hFindFile, &slot)) {
+        // Close the REAL handle whenever we still hold one. `realValid` is
+        // cleared when FindNextFile drains the real enumeration, but the kernel
+        // handle stays open until FindClose -- deciding on `realValid` leaked it.
+        HANDLE hReal = g_synthW[slot].hReal;
+        if (hReal != INVALID_HANDLE_VALUE && RealFindClose) RealFindClose(hReal);
+        FreeSynthSlot(g_synthW, slot);
+        return TRUE;
+    }
+    if (SynthSlotFromHandleA(hFindFile, &slot)) {
+        HANDLE hReal = g_synthA[slot].hReal;
+        if (hReal != INVALID_HANDLE_VALUE && RealFindClose) RealFindClose(hReal);
+        FreeSynthSlot(g_synthA, slot);
+        return TRUE;
+    }
+    // A core pseudo-handle whose slot is no longer live (a double FindClose, or
+    // a slot freed at FindNext exhaustion by an older build) must NEVER reach
+    // the real FindClose: the kernel dereferences the handle and faults
+    // (kernelbase!FindClose+0x2B, ECX = the pseudo-handle value). Real kernel
+    // handles are small multiples of 4, so neither tag can collide with one.
+    DWORD v = (DWORD)hFindFile;
+    if ((v & 0xFFFFFF00u) == KBSE_ENUM_TAG_W || (v & 0xFFFFFF00u) == KBSE_ENUM_TAG_A)
+        return TRUE;
+    return RealFindClose ? RealFindClose(hFindFile) : FindClose(hFindFile);
+}
+
+static bool EnsureFindCloseHook() {
+    if (g_closeHooked) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "FindClose");
+    if (!addr) return false;
+    // rule 9: outTrampoline publishes the trampoline (RealFindClose) before the
+    // E9 JMP lands, so there is no call-[NULL] startup race.
+    if (!g_hookFindClose.Install((DWORD)addr, HookedFindClose, (DWORD*)&RealFindClose)) return false;
+    g_closeHooked = true;
+    KBLog("KBSE Core: FindClose hook installed at 0x%p", addr);
+    return true;
+}
+
+// ── FindFirstFileW / FindNextFileW ───────────────────────────────────────
+static KBSE_FindFirstFileW_Callback g_findFirstWCallbacks[MAX_CALLBACKS];
+static int g_findFirstWCallbackCount = 0;
+static Hook g_hookFindFirstW;
+static Hook g_hookFindNextW;
+typedef HANDLE (WINAPI *FindFirstFileW_t)(LPCWSTR, LPWIN32_FIND_DATAW);
+static FindFirstFileW_t RealFindFirstFileW = NULL;
+typedef BOOL (WINAPI *FindNextFileW_t)(HANDLE, LPWIN32_FIND_DATAW);
+static FindNextFileW_t RealFindNextFileW = NULL;
+static bool g_nextWHooked = false;
+static __declspec(thread) int t_inFindFirstW = 0;
+static __declspec(thread) int t_inFindNextW = 0;
+
+static HANDLE WINAPI HookedFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData) {
+    if (t_inFindFirstW || g_findFirstWCallbackCount == 0)
+        return RealFindFirstFileW(lpFileName, lpFindFileData);
+    t_inFindFirstW = 1;
+    HANDLE result = INVALID_HANDLE_VALUE;
+    __try {
+        WIN32_FIND_DATAW tmp[KBSE_ENUM_MAX];
+        int n = 0;
+        // Callbacks run in registration order; each fills the tail of the buffer
+        // and its entries are concatenated (several plugins may inject into the
+        // same path).
+        for (int i = 0; i < g_findFirstWCallbackCount && n < KBSE_ENUM_MAX; i++) {
+            int room = KBSE_ENUM_MAX - n;
+            int r = g_findFirstWCallbacks[i](lpFileName, tmp + n, room);
+            if (r > room) r = room;   // defensive: clamp a misbehaving callback
+            if (r > 0) n += r;
+        }
+        HANDLE hReal = RealFindFirstFileW(lpFileName, lpFindFileData);
+        if (n <= 0) {
+            result = hReal;   // no synthetic entries: exact pass-through
+        } else {
+            int slot = ClaimSynthSlot(g_synthW);
+            if (slot < 0) {
+                if (!g_synthOverflowWarnedW) {
+                    g_synthOverflowWarnedW = true;
+                    KBLog("KBSE Core: WARNING FindFirstFileW synthetic table full (%d slots); passing through", KBSE_ENUM_MAX);
+                }
+                result = hReal;
+            } else {
+                SynthEnum& s = g_synthW[slot];
+                s.hReal = hReal;
+                s.realValid = (hReal != INVALID_HANDLE_VALUE);
+                s.count = n;
+                memcpy(s.e.w, tmp, sizeof(WIN32_FIND_DATAW) * (size_t)n);
+                if (s.realValid) {
+                    // Real directory: lpFindFileData already holds its first entry
+                    // (keep it). Synthetic entries are appended after the real ones
+                    // by FindNextFileW, so start at 0.
+                    s.idx = 0;
+                } else {
+                    // No real directory: synthetic entry 0 is returned directly.
+                    s.idx = 1;
+                    if (lpFindFileData) memcpy(lpFindFileData, &s.e.w[0], sizeof(WIN32_FIND_DATAW));
+                }
+                result = SynthHandleW(slot);
+            }
+        }
+    } __finally {
+        t_inFindFirstW = 0;
+    }
+    return result;
+}
+
+static BOOL WINAPI HookedFindNextFileW(HANDLE hFindFile, LPWIN32_FIND_DATAW lpFindFileData) {
+    int slot;
+    if (t_inFindNextW || !SynthSlotFromHandleW(hFindFile, &slot))
+        return RealFindNextFileW(hFindFile, lpFindFileData);
+    t_inFindNextW = 1;
+    BOOL result = FALSE;
+    __try {
+        SynthEnum& s = g_synthW[slot];
+        // Real entries first (never losing the one FindFirstFile already
+        // delivered), then the synthetic entries appended by the callback.
+        if (s.realValid) {
+            if (RealFindNextFileW(s.hReal, lpFindFileData)) {
+                result = TRUE;
+            } else {
+                s.realValid = FALSE;   // real enumeration is exhausted
+            }
+        }
+        if (!result && s.idx < s.count) {
+            if (lpFindFileData) memcpy(lpFindFileData, &s.e.w[s.idx], sizeof(WIN32_FIND_DATAW));
+            s.idx++;
+            result = TRUE;
+        }
+        // Do NOT free the slot on exhaustion: the engine's loop is
+        // FindFirst -> while(FindNext) -> FindClose, so the slot must live
+        // until FindClose. Freeing here left the subsequent FindClose holding a
+        // dead pseudo-handle that got forwarded to the real FindClose -> AV.
+    } __finally {
+        t_inFindNextW = 0;
+    }
+    return result;
+}
+
+static bool EnsureFindNextFileWHook() {
+    if (g_nextWHooked) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "FindNextFileW");
+    if (!addr) return false;
+    if (!g_hookFindNextW.Install((DWORD)addr, HookedFindNextFileW, (DWORD*)&RealFindNextFileW)) return false;
+    g_nextWHooked = true;
+    KBLog("KBSE Core: FindNextFileW hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool InstallFindFirstFileWHook() {
+    if (RealFindFirstFileW) return true; // already installed
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "FindFirstFileW");
+    if (!addr) return false;
+    if (!EnsureFindNextFileWHook()) return false;
+    if (!EnsureFindCloseHook()) return false;
+    if (!g_hookFindFirstW.Install((DWORD)addr, HookedFindFirstFileW,
+            (DWORD*)&RealFindFirstFileW)) return false;
+    KBLog("KBSE Core: FindFirstFileW hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool RegisterFindFirstFileWCallback(KBSE_FindFirstFileW_Callback callback) {
+    if (!callback) return false;
+    if (g_findFirstWCallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallFindFirstFileWHook()) return false;
+    g_findFirstWCallbacks[g_findFirstWCallbackCount++] = callback;
+    KBLog("KBSE Core: FindFirstFileW callback registered (total=%d)", g_findFirstWCallbackCount);
+    return true;
+}
+
+// ── FindFirstFileA / FindNextFileA ───────────────────────────────────────
+static KBSE_FindFirstFileA_Callback g_findFirstACallbacks[MAX_CALLBACKS];
+static int g_findFirstACallbackCount = 0;
+static Hook g_hookFindFirstA;
+static Hook g_hookFindNextA;
+typedef HANDLE (WINAPI *FindFirstFileA_t)(LPCSTR, LPWIN32_FIND_DATAA);
+static FindFirstFileA_t RealFindFirstFileA = NULL;
+typedef BOOL (WINAPI *FindNextFileA_t)(HANDLE, LPWIN32_FIND_DATAA);
+static FindNextFileA_t RealFindNextFileA = NULL;
+static bool g_nextAHooked = false;
+static __declspec(thread) int t_inFindFirstA = 0;
+static __declspec(thread) int t_inFindNextA = 0;
+
+static HANDLE WINAPI HookedFindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFileData) {
+    if (t_inFindFirstA || g_findFirstACallbackCount == 0)
+        return RealFindFirstFileA(lpFileName, lpFindFileData);
+    t_inFindFirstA = 1;
+    HANDLE result = INVALID_HANDLE_VALUE;
+    __try {
+        WIN32_FIND_DATAA tmp[KBSE_ENUM_MAX];
+        int n = 0;
+        // Callbacks run in registration order; each fills the tail of the buffer
+        // and its entries are concatenated (several plugins may inject into the
+        // same path).
+        for (int i = 0; i < g_findFirstACallbackCount && n < KBSE_ENUM_MAX; i++) {
+            int room = KBSE_ENUM_MAX - n;
+            int r = g_findFirstACallbacks[i](lpFileName, tmp + n, room);
+            if (r > room) r = room;   // defensive: clamp a misbehaving callback
+            if (r > 0) n += r;
+        }
+        HANDLE hReal = RealFindFirstFileA(lpFileName, lpFindFileData);
+        if (n <= 0) {
+            result = hReal;
+        } else {
+            int slot = ClaimSynthSlot(g_synthA);
+            if (slot < 0) {
+                if (!g_synthOverflowWarnedA) {
+                    g_synthOverflowWarnedA = true;
+                    KBLog("KBSE Core: WARNING FindFirstFileA synthetic table full (%d slots); passing through", KBSE_ENUM_MAX);
+                }
+                result = hReal;
+            } else {
+                SynthEnum& s = g_synthA[slot];
+                s.hReal = hReal;
+                s.realValid = (hReal != INVALID_HANDLE_VALUE);
+                s.count = n;
+                memcpy(s.e.a, tmp, sizeof(WIN32_FIND_DATAA) * (size_t)n);
+                if (s.realValid) {
+                    // Real directory: lpFindFileData already holds its first entry
+                    // (keep it); synthetic entries are appended after the real ones.
+                    s.idx = 0;
+                } else {
+                    s.idx = 1;
+                    if (lpFindFileData) memcpy(lpFindFileData, &s.e.a[0], sizeof(WIN32_FIND_DATAA));
+                }
+                result = SynthHandleA(slot);
+            }
+        }
+    } __finally {
+        t_inFindFirstA = 0;
+    }
+    return result;
+}
+
+static BOOL WINAPI HookedFindNextFileA(HANDLE hFindFile, LPWIN32_FIND_DATAA lpFindFileData) {
+    int slot;
+    if (t_inFindNextA || !SynthSlotFromHandleA(hFindFile, &slot))
+        return RealFindNextFileA(hFindFile, lpFindFileData);
+    t_inFindNextA = 1;
+    BOOL result = FALSE;
+    __try {
+        SynthEnum& s = g_synthA[slot];
+        // Real entries first (never losing the one FindFirstFile already
+        // delivered), then the synthetic entries appended by the callback.
+        if (s.realValid) {
+            if (RealFindNextFileA(s.hReal, lpFindFileData)) {
+                result = TRUE;
+            } else {
+                s.realValid = FALSE;   // real enumeration is exhausted
+            }
+        }
+        if (!result && s.idx < s.count) {
+            if (lpFindFileData) memcpy(lpFindFileData, &s.e.a[s.idx], sizeof(WIN32_FIND_DATAA));
+            s.idx++;
+            result = TRUE;
+        }
+        // Do NOT free the slot on exhaustion: the slot must survive until
+        // FindClose (see HookedFindNextFileW).
+    } __finally {
+        t_inFindNextA = 0;
+    }
+    return result;
+}
+
+static bool EnsureFindNextFileAHook() {
+    if (g_nextAHooked) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "FindNextFileA");
+    if (!addr) return false;
+    if (!g_hookFindNextA.Install((DWORD)addr, HookedFindNextFileA, (DWORD*)&RealFindNextFileA)) return false;
+    g_nextAHooked = true;
+    KBLog("KBSE Core: FindNextFileA hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool InstallFindFirstFileAHook() {
+    if (RealFindFirstFileA) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "FindFirstFileA");
+    if (!addr) return false;
+    if (!EnsureFindNextFileAHook()) return false;
+    if (!EnsureFindCloseHook()) return false;
+    if (!g_hookFindFirstA.Install((DWORD)addr, HookedFindFirstFileA,
+            (DWORD*)&RealFindFirstFileA)) return false;
+    KBLog("KBSE Core: FindFirstFileA hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool RegisterFindFirstFileACallback(KBSE_FindFirstFileA_Callback callback) {
+    if (!callback) return false;
+    if (g_findFirstACallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallFindFirstFileAHook()) return false;
+    g_findFirstACallbacks[g_findFirstACallbackCount++] = callback;
+    KBLog("KBSE Core: FindFirstFileA callback registered (total=%d)", g_findFirstACallbackCount);
+    return true;
+}
+
+// GetFileAttributesW (PRE-hook)
+static KBSE_GetFileAttributesW_Callback g_getAttrWCallbacks[MAX_CALLBACKS];
+static int g_getAttrWCallbackCount = 0;
+static Hook g_hookGetAttrW;
+typedef DWORD (WINAPI *GetFileAttributesW_t)(LPCWSTR);
+static GetFileAttributesW_t RealGetFileAttributesW = NULL;
+static __declspec(thread) int t_inGetAttrW = 0;
+
+static DWORD WINAPI HookedGetFileAttributesW(LPCWSTR lpFileName) {
+    if (t_inGetAttrW || g_getAttrWCallbackCount == 0)
+        return RealGetFileAttributesW(lpFileName);
+    t_inGetAttrW = 1;
+    DWORD result = INVALID_FILE_ATTRIBUTES;
+    __try {
+        bool handled = false;
+        for (int i = 0; i < g_getAttrWCallbackCount; i++) {
+            DWORD attrs = INVALID_FILE_ATTRIBUTES;
+            if (g_getAttrWCallbacks[i](lpFileName, &attrs)) {
+                result = attrs;
+                handled = true;
+                break;
+            }
+        }
+        if (!handled) result = RealGetFileAttributesW(lpFileName);
+    } __finally {
+        t_inGetAttrW = 0;
+    }
+    return result;
+}
+
+static bool InstallGetFileAttributesWHook() {
+    if (RealGetFileAttributesW) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "GetFileAttributesW");
+    if (!addr) return false;
+    if (!g_hookGetAttrW.Install((DWORD)addr, HookedGetFileAttributesW,
+            (DWORD*)&RealGetFileAttributesW)) return false;
+    KBLog("KBSE Core: GetFileAttributesW hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool RegisterGetFileAttributesWCallback(KBSE_GetFileAttributesW_Callback callback) {
+    if (!callback) return false;
+    if (g_getAttrWCallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallGetFileAttributesWHook()) return false;
+    g_getAttrWCallbacks[g_getAttrWCallbackCount++] = callback;
+    KBLog("KBSE Core: GetFileAttributesW callback registered (total=%d)", g_getAttrWCallbackCount);
+    return true;
+}
+
+// GetFileAttributesA (PRE-hook)
+static KBSE_GetFileAttributesA_Callback g_getAttrACallbacks[MAX_CALLBACKS];
+static int g_getAttrACallbackCount = 0;
+static Hook g_hookGetAttrA;
+typedef DWORD (WINAPI *GetFileAttributesA_t)(LPCSTR);
+static GetFileAttributesA_t RealGetFileAttributesA = NULL;
+static __declspec(thread) int t_inGetAttrA = 0;
+
+static DWORD WINAPI HookedGetFileAttributesA(LPCSTR lpFileName) {
+    if (t_inGetAttrA || g_getAttrACallbackCount == 0)
+        return RealGetFileAttributesA(lpFileName);
+    t_inGetAttrA = 1;
+    DWORD result = INVALID_FILE_ATTRIBUTES;
+    __try {
+        bool handled = false;
+        for (int i = 0; i < g_getAttrACallbackCount; i++) {
+            DWORD attrs = INVALID_FILE_ATTRIBUTES;
+            if (g_getAttrACallbacks[i](lpFileName, &attrs)) {
+                result = attrs;
+                handled = true;
+                break;
+            }
+        }
+        if (!handled) result = RealGetFileAttributesA(lpFileName);
+    } __finally {
+        t_inGetAttrA = 0;
+    }
+    return result;
+}
+
+static bool InstallGetFileAttributesAHook() {
+    if (RealGetFileAttributesA) return true;
+    HMODULE hKernelBase = GetModuleHandleA("kernelbase.dll");
+    if (!hKernelBase) return false;
+    void* addr = GetProcAddress(hKernelBase, "GetFileAttributesA");
+    if (!addr) return false;
+    if (!g_hookGetAttrA.Install((DWORD)addr, HookedGetFileAttributesA,
+            (DWORD*)&RealGetFileAttributesA)) return false;
+    KBLog("KBSE Core: GetFileAttributesA hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool RegisterGetFileAttributesACallback(KBSE_GetFileAttributesA_Callback callback) {
+    if (!callback) return false;
+    if (g_getAttrACallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallGetFileAttributesAHook()) return false;
+    g_getAttrACallbacks[g_getAttrACallbackCount++] = callback;
+    KBLog("KBSE Core: GetFileAttributesA callback registered (total=%d)", g_getAttrACallbackCount);
+    return true;
+}
+
+// Real-accessor wrappers (mirror CoreRealCreateFileW: use the trampoline when
+// installed, else the raw API — safe, because a NULL trampoline means the hook
+// is not live).
+static HANDLE WINAPI CoreRealFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData) {
+    if (RealFindFirstFileW) return RealFindFirstFileW(lpFileName, lpFindFileData);
+    return FindFirstFileW(lpFileName, lpFindFileData);
+}
+static HANDLE WINAPI CoreRealFindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFileData) {
+    if (RealFindFirstFileA) return RealFindFirstFileA(lpFileName, lpFindFileData);
+    return FindFirstFileA(lpFileName, lpFindFileData);
+}
+static BOOL WINAPI CoreRealFindNextFileW(HANDLE hFindFile, LPWIN32_FIND_DATAW lpFindFileData) {
+    if (RealFindNextFileW) return RealFindNextFileW(hFindFile, lpFindFileData);
+    return FindNextFileW(hFindFile, lpFindFileData);
+}
+static BOOL WINAPI CoreRealFindNextFileA(HANDLE hFindFile, LPWIN32_FIND_DATAA lpFindFileData) {
+    if (RealFindNextFileA) return RealFindNextFileA(hFindFile, lpFindFileData);
+    return FindNextFileA(hFindFile, lpFindFileData);
+}
+static BOOL WINAPI CoreRealFindClose(HANDLE hFindFile) {
+    if (RealFindClose) return RealFindClose(hFindFile);
+    return FindClose(hFindFile);
+}
+static DWORD WINAPI CoreRealGetFileAttributesW(LPCWSTR lpFileName) {
+    if (RealGetFileAttributesW) return RealGetFileAttributesW(lpFileName);
+    return GetFileAttributesW(lpFileName);
+}
+static DWORD WINAPI CoreRealGetFileAttributesA(LPCSTR lpFileName) {
+    if (RealGetFileAttributesA) return RealGetFileAttributesA(lpFileName);
+    return GetFileAttributesA(lpFileName);
 }
 
 // ── File I/O hooks (v11+) ─────────────────────────────────────────────────
@@ -804,6 +1356,65 @@ static bool RegisterCloseHandleCallback(KBSE_CloseHandle_Callback callback) {
     return true;
 }
 
+// GetFileSize (v19+) — post-hook with override. The engine sizes a loose file's
+// read buffer from this value (FileOnDisk_c load: CreateFileA → GetFileSize →
+// alloc → ReadFile → CloseHandle), so a plugin that serves a synthetic handle
+// (phantom file, or a payload-appended file) whose logical length differs from
+// the backing file's on-disk size must register here to report the real length.
+static KBSE_GetFileSize_Callback g_getFileSizeCallbacks[MAX_CALLBACKS];
+static int g_getFileSizeCallbackCount = 0;
+static Hook g_hookGetFileSize;
+typedef DWORD (WINAPI *GetFileSize_t)(HANDLE, LPDWORD);
+static GetFileSize_t RealGetFileSize = NULL;
+static __declspec(thread) int t_inGetFileSize = 0;
+
+static DWORD WINAPI HookedGetFileSize(HANDLE hFile, LPDWORD lpFileSizeHigh) {
+    if (t_inGetFileSize || g_getFileSizeCallbackCount == 0)
+        return RealGetFileSize(hFile, lpFileSizeHigh);
+    t_inGetFileSize = 1;
+    DWORD result = INVALID_FILE_SIZE;
+    __try {
+        DWORD realHigh = 0;
+        // Always capture the high word so callbacks see the true full size even
+        // when the caller passed lpFileSizeHigh == NULL; mirror it back only if
+        // the caller asked for it.
+        DWORD realLow = RealGetFileSize(hFile, &realHigh);
+        if (lpFileSizeHigh) *lpFileSizeHigh = realHigh;
+        result = realLow;
+        for (int i = 0; i < g_getFileSizeCallbackCount; i++) {
+            DWORD outLow = realLow, outHigh = realHigh;
+            if (g_getFileSizeCallbacks[i](hFile, realLow, realHigh, &outLow, &outHigh)) {
+                result = outLow;
+                if (lpFileSizeHigh) *lpFileSizeHigh = outHigh;
+                break;
+            }
+        }
+    } __finally {
+        t_inGetFileSize = 0;
+    }
+    return result;
+}
+
+static bool InstallGetFileSizeHook() {
+    if (RealGetFileSize) return true; // already installed
+    void* addr = KernelBaseProc("GetFileSize");
+    if (!addr) return false;
+    // rule 9: outTrampoline publishes the trampoline before the E9 JMP lands.
+    if (!g_hookGetFileSize.Install((DWORD)addr, HookedGetFileSize,
+            (DWORD*)&RealGetFileSize)) return false;
+    KBLog("KBSE Core: GetFileSize hook installed at 0x%p", addr);
+    return true;
+}
+
+static bool RegisterGetFileSizeCallback(KBSE_GetFileSize_Callback callback) {
+    if (!callback) return false;
+    if (g_getFileSizeCallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallGetFileSizeHook()) return false;
+    g_getFileSizeCallbacks[g_getFileSizeCallbackCount++] = callback;
+    KBLog("KBSE Core: GetFileSize callback registered (total=%d)", g_getFileSizeCallbackCount);
+    return true;
+}
+
 // DeleteFileA (v15+) — pre-hook. KBCW writes saves as temp → DeleteFileA(old
 // .sav) → MoveFileA(temp → .sav); a save guardian needs to snapshot the old
 // save before the delete. Callbacks observe (void) then the real delete runs.
@@ -958,11 +1569,16 @@ static BOOL WINAPI CoreRealMoveFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFile
     return MoveFileA(lpExistingFileName, lpNewFileName);
 }
 
+static DWORD WINAPI CoreRealGetFileSize(HANDLE hFile, LPDWORD lpFileSizeHigh) {
+    if (RealGetFileSize) return RealGetFileSize(hFile, lpFileSizeHigh);
+    return GetFileSize(hFile, lpFileSizeHigh);
+}
+
 // ── KFS file-object method hooks (v13+) ────────────────────────────────────
 // kb.exe parses .kfs archives through a shared file-object method table
 // (research: .trellis/tasks/08-12-kbse-io-cache/research/game-file-object.md).
 // The structure parser issues millions of 1-byte ReadFile syscalls via the
-// READ method (kfs read). Hook the method table functions (ONE hook covers ALL
+// READ method kfs_read. Hook the method table functions (ONE hook covers ALL
 // kfs objects — archive + entry objects share the same function pointers) so a
 // plugin can virtualize read/seek/pos-query/close and serve bytes from a
 // read-ahead buffer. This is the "replace the slow primitive" approach (like
@@ -1041,7 +1657,7 @@ static void OnKfsClose(HANDLE hFile) {
     }
 }
 
-// kfs READ method: EDX=hFile+1, [esp+4]=buf, [esp+8]=count; returns bytes read;
+// kfs_read READ: EDX=hFile+1, [esp+4]=buf, [esp+8]=count; returns bytes read;
 // retn 8. If a callback consumed the read (EAX >= 0), return that count to the
 // game directly; else fall through to the original ReadFile call.
 //
@@ -1051,7 +1667,7 @@ static void OnKfsClose(HANDLE hFile) {
 // (EBX/ESI/EDI/EBP)，EAX/ECX/EDX 是 __fastcall 风格调用的易失参数可自由使用，
 // EAX 返回值自然保留（C 分发器 OnKfsRead 本身也保证 callee-saved 不被破坏）。
 //
-// 关键：fall-through 前必须从栈恢复 EDX=hFile+1。原函数（kfs read）的
+// 关键：fall-through 前必须从栈恢复 EDX=hFile+1。原函数 kfs_read 的
 // ReadFile(hFile, ...) 依赖 EDX（`dec edx; push edx`）——EDX 是 __fastcall
 // 参数，会被下面的 `mov edx,[esp+24]`（count）和 C 调用 OnKfsRead 覆盖；
 // 若 fall-through 时 EDX 已是垃圾，原 ReadFile 拿到错误句柄 → 读失败 →
@@ -1092,7 +1708,7 @@ kfsReadFallthrough:
     }
 }
 
-// kfs SEEK method: EDX=hFile+1, [esp+4]=offset, [esp+8]=moveMethod; returns
+// kfs_seek SEEK: EDX=hFile+1, [esp+4]=offset, [esp+8]=moveMethod; returns
 // 1 on error / 0 success; retn 8. Callbacks update virtual state, then ALWAYS
 // run the original SetFilePointer (keeps the OS pointer in sync).
 static void __declspec(naked) HookedKfsSeek() {
@@ -1112,11 +1728,11 @@ static void __declspec(naked) HookedKfsSeek() {
     }
 }
 
-// kfs POS-QUERY method: EDX=hFile+1; returns current OS position; no cleanup.
+// kfs_pos_query POS QUERY: EDX=hFile+1; returns current OS position; no cleanup.
 // If a callback returns a position (!= -1), EAX already holds it → return
 // directly; else fall through to the original query. 与 HookedKfsRead 相同：
 // 不用 pushad / 共享临时，只保存 callee-saved 寄存器，EAX 自然保留（无竞态）。
-// 关键：fall-through 前恢复 EDX=hFile+1（原函数（kfs pos-query）用 `dec edx` 依赖
+// 关键：fall-through 前恢复 EDX=hFile+1（原函数 kfs_pos_query 用 `dec edx` 依赖
 // EDX——C 调用 OnKfsPosQuery 会破坏它）。
 static void __declspec(naked) HookedKfsPosQuery() {
     __asm {
@@ -1149,7 +1765,7 @@ kfsPosFallthrough:
     }
 }
 
-// kfs CLOSE method: EDX=hFile+1; returns 0 success / -1 fail; no cleanup.
+// kfs_close CLOSE: EDX=hFile+1; returns 0 success / -1 fail; no cleanup.
 // Callbacks free cache state, then the original CloseHandle always runs.
 static void __declspec(naked) HookedKfsClose() {
     __asm {
@@ -1165,19 +1781,19 @@ static void __declspec(naked) HookedKfsClose() {
 }
 
 // Lazy installs — one per method, fired on first callback registration.
-// Address calc uses the static-analysis VA at image base 0x400000. Each KFS
-// method is a different address in kb.exe vs editor.exe (separate builds), so
-// the VA is chosen per host variant.
+// Address calc uses the disassembly image address at image base 0x400000. Each KFS method is a
+// different address in kb.exe vs editor.exe (separate builds), so the image address is
+// chosen per host variant.
 //
-// kb.exe → editor.exe VA mapping (editor = opcode-identical KFS archive
+// kb.exe → editor.exe image address mapping (editor = opcode-identical KFS archive
 // subsystem, research-verified member functions). NOTE: these are VAs (image
-// base 0x400000), because the installer computes `base - 0x400000 + VA` to get
-// the absolute runtime address — the original hardcoded the kb VA (0x6544D0).
-//   kfs read       0x6544D0 → 0x6D64E0   (editor read method)
-//   kfs seek       0x654520 → 0x6D6530   (editor seek method, SetFilePointer)
-//   kfs pos-query  0x654510 → 0x6D6520   (editor pos-query method)
-//   kfs close      0x654560 → 0x6D6570   (editor close method)
-//   kfs archive-open 0x652800 → 0x6D5940 (editor archive-open method)
+// base 0x400000), because the installer computes `base - 0x400000 + image address` to get
+// the absolute runtime address — the original hardcoded the kb image address (0x6544D0).
+//   kfs read       0x6544D0 → 0x6D64E0   (editor editor_kfs_read)
+//   kfs seek       0x654520 → 0x6D6530   (editor editor_kfs_seek, SetFilePointer)
+//   kfs pos-query  0x654510 → 0x6D6520   (editor editor_kfs_pos_query)
+//   kfs close      0x654560 → 0x6D6570   (editor editor_kfs_close)
+//   kfs archive-open 0x652800 → 0x6D5940 (editor editor_kfs_archive_open)
 struct KfsHookAddr { DWORD kbVa; DWORD editorVa; };
 static DWORD KfsAddressForHost(const KfsHookAddr& a) {
     return kbse_host::DetectHostVariant() == kbse_host::VariantKBEE ? a.editorVa : a.kbVa;
@@ -1201,7 +1817,7 @@ static bool InstallKfsReadHook() {
         return false;
     }
     DWORD base = (DWORD)exe;
-    DWORD rva  = KfsAddressForHost(kAddrKfsRead);   // NOTE: this IS the VA; name kept for log clarity
+    DWORD rva  = KfsAddressForHost(kAddrKfsRead);   // NOTE: this IS the image address; name kept for log clarity
     DWORD addr = base - 0x400000 + rva;
     KBLog("KBSE Core: kfs read (%c%02X) at 0x%X (base=0x%X)",
           kbse_host::DetectHostVariant()==kbse_host::VariantKBEE ? 'E':'K', rva & 0xFFFF, addr, base);
@@ -1224,7 +1840,7 @@ static bool InstallKfsSeekHook() {
     }
     DWORD base = (DWORD)exe;
     DWORD addr = base - 0x400000 + KfsAddressForHost(kAddrKfsSeek);
-    KBLog("KBSE Core: kfs seek (address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsSeek), addr, base);
+    KBLog("KBSE Core: kfs seek (image address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsSeek), addr, base);
     if (!g_hookKfsSeek.Install(addr, HookedKfsSeek, &g_kfsSeekTrampoline)) {
         KBLog("KBSE Core: kfs seek hook INSTALL FAILED");
         return false;
@@ -1244,7 +1860,7 @@ static bool InstallKfsPosQueryHook() {
     }
     DWORD base = (DWORD)exe;
     DWORD addr = base - 0x400000 + KfsAddressForHost(kAddrKfsPosQuery);
-    KBLog("KBSE Core: kfs pos-query (address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsPosQuery), addr, base);
+    KBLog("KBSE Core: kfs pos-query (image address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsPosQuery), addr, base);
     if (!g_hookKfsPosQuery.Install(addr, HookedKfsPosQuery, &g_kfsPosQueryTrampoline)) {
         KBLog("KBSE Core: kfs pos-query hook INSTALL FAILED");
         return false;
@@ -1264,7 +1880,7 @@ static bool InstallKfsCloseHook() {
     }
     DWORD base = (DWORD)exe;
     DWORD addr = base - 0x400000 + KfsAddressForHost(kAddrKfsClose);
-    KBLog("KBSE Core: kfs close (address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsClose), addr, base);
+    KBLog("KBSE Core: kfs close (image address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsClose), addr, base);
     if (!g_hookKfsClose.Install(addr, HookedKfsClose, &g_kfsCloseTrampoline)) {
         KBLog("KBSE Core: kfs close hook INSTALL FAILED");
         return false;
@@ -1312,13 +1928,13 @@ static bool RegisterKfsCloseCallback(KBSE_KfsClose_Callback callback) {
 }
 
 // ── KFS archive-open hook (v14) ────────────────────────────────────────────
-// Hooks the kfs ARCHIVE OPEN function (kb 0x652800). Called once
+// Hooks kfs_archive_open (image address 0x652800) — the kfs ARCHIVE OPEN function. Called once
 // per archive with __fastcall(param_1 in ECX — unused, filename in EDX);
 // returns the archive object in EAX (0 = fail). Entry bytes `83 EC C4 53 55`
 // (sub esp,0C4h; push ebx; push ebp) → clean 5-byte JMP. After the original
 // returns, the object fields are:
 //   obj+0x20 = hFile+1, obj+0x2C = base offset, obj+0x34 = central-dir offset
-//   (set by the EOCD cd-setter from the EOCD cdOffset), obj+0x40 = central-dir size
+//   (set by kfs_eocd_setup from the EOCD cdOffset), obj+0x40 = central-dir size
 //   (EOCD cdSize; NOTE: obj+0x38 is the parse-ok flag, NOT cdSize — the
 //   research doc's +0x38 claim is wrong, verified against real .kfs files).
 // A plugin preloads [cdOffset+base, cdOffset+base+cdSize) into memory so the
@@ -1340,7 +1956,7 @@ static void OnKfsArchiveOpen(HANDLE hFile, DWORD64 cdOffset, DWORD64 cdSize, DWO
     }
 }
 
-// kfs archive-open: __fastcall(param_1=ECX unused, filename=EDX) → EAX = archive obj.
+// kfs_archive_open: __fastcall(param_1=ECX unused, filename=EDX) → EAX = archive obj.
 //
 // C 风格 __fastcall（参考 HookedSub807C90 模式）——不能用裸汇编：
 // 旧实现裸汇编 push 了 16 字节（4×callee-saved）+ call 压 4 字节再调 trampoline，
@@ -1371,7 +1987,7 @@ static void* __fastcall HookedKfsArchiveOpen(int param_1, const char* filename) 
 }
 
 // Lazy install — fired on first callback registration. Address calc uses the
-// static-analysis VA (kb 0x652800 / editor 0x6D5940) at image base 0x400000.
+// disassembly image address (kb 0x652800 / editor 0x6D5940) at image base 0x400000.
 static bool InstallKfsArchiveOpenHook() {
     if (g_kfsArchiveOpenHookInstalled) return true;
     HMODULE exe = KfsHostBase();
@@ -1381,7 +1997,7 @@ static bool InstallKfsArchiveOpenHook() {
     }
     DWORD base = (DWORD)exe;
     DWORD addr = base - 0x400000 + KfsAddressForHost(kAddrKfsArchiveOpen);
-    KBLog("KBSE Core: kfs archive-open (address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsArchiveOpen), addr, base);
+    KBLog("KBSE Core: kfs archive-open (image address 0x%X) at 0x%X (base=0x%X)", KfsAddressForHost(kAddrKfsArchiveOpen), addr, base);
     if (!g_hookKfsArchiveOpen.Install(addr, HookedKfsArchiveOpen, &g_kfsArchiveOpenTrampoline)) {
         KBLog("KBSE Core: kfs archive-open hook INSTALL FAILED");
         return false;
@@ -1421,6 +2037,15 @@ static bool RegisterKfsArchiveOpenCallback(KBSE_ArchiveOpen_Callback callback) {
 #define D3D9_SETSTREAMSOURCE       100
 #define D3D9_SETINDICES            104
 #define D3D9_SETTRANSFORM          44
+// CreateDevice lives on the IDirect3D9 table (3 IUnknown + 13 IDirect3D9
+// methods in d3d9.h declaration order → slot 16). Reset lives on the
+// IDirect3DDevice9 table (TestCooperativeLevel=3 … GetNumberOfSwapChains=15
+// → Reset=16). Same number, TWO DIFFERENT tables — verified line-by-line
+// against Windows 10 SDK 10.0.22621.0 shared/d3d9.h (slot 14 is GetSwapChain,
+// NOT Reset; the temp-device trick only yields device slots, so CreateDevice
+// needs a parallel temp-IDirect3D9 vtable path — see InstallD3D9Hooks).
+#define D3D9_CREATEDEVICE          16   // IDirect3D9 table
+#define D3D9_RESET                 16   // IDirect3DDevice9 table
 
 // Type definitions for hooked D3D9 functions
 typedef HRESULT (__stdcall *EndScene_t)(IDirect3DDevice9*);
@@ -1636,6 +2261,58 @@ static HRESULT __stdcall HookedSetVertexShader(
     return hr;
 }
 
+// ── CreateDevice (v17+, IDirect3D9 table slot D3D9_CREATEDEVICE) ────────────
+// Body-hook (5-byte JMP + trampoline via HookHelpers.h); NEVER a vtable-entry
+// write — DXVK's d3d9 device vtable is read-only and patching it faults.
+// Callbacks mutate pPP in place (Windowed / RefreshRate / size); core always
+// runs the real CreateDevice afterwards (no skip semantics — the game must
+// get a device or it cannot start).
+typedef HRESULT (__stdcall *CreateDevice_t)(
+    IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD,
+    D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+static KBSE_CreateDevice_Callback g_createDeviceCallbacks[MAX_CALLBACKS];
+static int g_createDeviceCallbackCount = 0;
+static Hook g_hookCreateDevice;
+static CreateDevice_t g_realCreateDevice = NULL;
+
+static HRESULT __stdcall HookedCreateDevice(
+    IDirect3D9* self, UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow,
+    DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pPP, IDirect3DDevice9** ppDevice)
+{
+    if (pPP) {
+        for (int i = 0; i < g_createDeviceCallbackCount; i++)
+            g_createDeviceCallbacks[i](self, pPP);
+    }
+
+    CreateDevice_t orig = (CreateDevice_t)g_hookCreateDevice.trampoline;
+    return orig(self, Adapter, DeviceType, hFocusWindow,
+                BehaviorFlags, pPP, ppDevice);
+}
+
+// ── Reset (v17+, IDirect3DDevice9 table slot D3D9_RESET) ────────────────────
+// Same body-hook pattern. The game calls Reset itself when the display mode
+// changes or after TestCooperativeLevel recovers from LOST; the plugin only
+// rewrites pp fields and returns — lost-device retry loops stay 100% game
+// logic, so no new failure mode is introduced.
+typedef HRESULT (__stdcall *DeviceReset_t)(
+    IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+static KBSE_DeviceReset_Callback g_deviceResetCallbacks[MAX_CALLBACKS];
+static int g_deviceResetCallbackCount = 0;
+static Hook g_hookDeviceReset;
+static DeviceReset_t g_realDeviceReset = NULL;
+
+static HRESULT __stdcall HookedReset(
+    IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pPP)
+{
+    if (pPP) {
+        for (int i = 0; i < g_deviceResetCallbackCount; i++)
+            g_deviceResetCallbacks[i](device, pPP);
+    }
+
+    DeviceReset_t orig = (DeviceReset_t)g_hookDeviceReset.trampoline;
+    return orig(device, pPP);
+}
+
 // ── D3D9 hook installation ────────────────────────────────────────────────
 static bool g_d3d9HooksInstalled = false;
 static bool g_d3d9InstallAttempted = false;
@@ -1719,6 +2396,9 @@ static bool InstallD3D9Hooks() {
 
     // Step 4: Read vtable and get function body addresses
     BYTE** vt = *(BYTE***)tempDevice;
+    // IDirect3D9 lives on its own table — the temp-device vtable only yields
+    // device slots, so resolve CreateDevice from the temp IDirect3D9 object.
+    BYTE** vt9 = *(BYTE***)tempD3D9;
 
     // Step 5: Install all hooks
     struct { void** hookPtr; DWORD vtableIndex; void* hookFunc; const char* name; } hookList[] = {
@@ -1730,6 +2410,7 @@ static bool InstallD3D9Hooks() {
         { (void**)&g_hookSVD,        D3D9_SETVERTEXDECLARATION,  HookedSetVertexDeclaration,  "SetVertexDeclaration" },
         { (void**)&g_hookST,         D3D9_SETTRANSFORM,          HookedSetTransform,          "SetTransform" },
         { (void**)&g_hookSVS,        D3D9_SETVERTEXSHADER,       HookedSetVertexShader,       "SetVertexShader" },
+        { (void**)&g_hookDeviceReset, D3D9_RESET,                HookedReset,                 "Reset" },
     };
 
     for (int i = 0; i < (int)(sizeof(hookList)/sizeof(hookList[0])); i++) {
@@ -1744,6 +2425,18 @@ static bool InstallD3D9Hooks() {
         }
     }
 
+    // CreateDevice is NOT on the device vtable — hook its body via the
+    // IDirect3D9 table address (function-body JMP, never a vtable write).
+    {
+        void* funcAddr = (void*)vt9[D3D9_CREATEDEVICE];
+        KBLog("KBSE Core: D3D9 CreateDevice at %p", funcAddr);
+        if (!g_hookCreateDevice.Install((DWORD)(ULONG_PTR)funcAddr, HookedCreateDevice)) {
+            KBLog("KBSE Core: FAILED to hook D3D9 CreateDevice");
+        } else {
+            KBLog("KBSE Core: D3D9 CreateDevice hook installed");
+        }
+    }
+
     // Step 6: Release temp resources (hooks remain)
     tempDevice->Release();
     tempD3D9->Release();
@@ -1751,6 +2444,10 @@ static bool InstallD3D9Hooks() {
 
     // Capture real DIP trampoline for plugins that need to call it directly
     g_realDIP = (DrawIndexedPrimitive_t)g_hookDIP.trampoline;
+    // Capture v17 trampolines (read at call time via the Hook structs above;
+    // cached here for the Real* accessor wrappers).
+    g_realCreateDevice = (CreateDevice_t)g_hookCreateDevice.trampoline;
+    g_realDeviceReset = (DeviceReset_t)g_hookDeviceReset.trampoline;
 
     g_d3d9HooksInstalled = true;
     KBLog("KBSE Core: All D3D9 hooks installed successfully");
@@ -1767,6 +2464,25 @@ static HRESULT __stdcall CoreRealDrawIndexedPrimitive(
     if (!g_realDIP) return E_FAIL;
     return g_realDIP(device, PrimitiveType, BaseVertexIndex,
                      MinVertexIndex, NumVertices, StartIndex, PrimitiveCount);
+}
+
+// ── v17 Real accessors: trampolines that bypass all callbacks ───────────────
+static HRESULT __stdcall CoreRealCreateDevice(
+    IDirect3D9* d3d9, UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow,
+    DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pPresentationParameters,
+    IDirect3DDevice9** ppReturnedDeviceInterface)
+{
+    if (!g_realCreateDevice) return E_FAIL;
+    return g_realCreateDevice(d3d9, Adapter, DeviceType, hFocusWindow,
+                              BehaviorFlags, pPresentationParameters,
+                              ppReturnedDeviceInterface);
+}
+
+static HRESULT __stdcall CoreRealReset(
+    IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pPresentationParameters)
+{
+    if (!g_realDeviceReset) return E_FAIL;
+    return g_realDeviceReset(device, pPresentationParameters);
 }
 
 // ── D3D9 callback registration functions ──────────────────────────────────
@@ -1890,9 +2606,215 @@ static bool RegisterSetVertexShaderPostCallback(KBSE_SetVertexShader_Post_Callba
     KBLog("KBSE Core: SVS_Post callback registered (total=%d)", g_svsPostCount);
     return true;
 }
+static bool RegisterCreateDeviceCallback(KBSE_CreateDevice_Callback callback) {
+    if (!callback) return false;
+    if (g_createDeviceCallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallD3D9Hooks()) return false;
+    g_createDeviceCallbacks[g_createDeviceCallbackCount++] = callback;
+    KBLog("KBSE Core: CreateDevice callback registered (total=%d)", g_createDeviceCallbackCount);
+    return true;
+}
+static bool RegisterDeviceResetCallback(KBSE_DeviceReset_Callback callback) {
+    if (!callback) return false;
+    if (g_deviceResetCallbackCount >= MAX_CALLBACKS) return false;
+    if (!InstallD3D9Hooks()) return false;
+    g_deviceResetCallbacks[g_deviceResetCallbackCount++] = callback;
+    KBLog("KBSE Core: DeviceReset callback registered (total=%d)", g_deviceResetCallbackCount);
+    return true;
+}
+
+// ── UI control event hook (v18) ────────────────────────────────────────────
+// The game dispatches EVERY control event (hover 1/2/3, click 0xC/0xD, press
+// 0xE, release 0xF) through `frame->vtable[+0x58](frame, code, name)` — the
+// frame's per-class handle_event. The frame vtable is discovered lazily from
+// the hover dispatcher hover_dispatcher (image address 0x668B40, `char __stdcall(DWORD* frame)`,
+// retn 4) which runs for the active form: the first time a frame is seen its
+// vtable +0x58 slot is replaced with UiHandleEventWrapper (the original saved in
+// a fixed table). The wrapper dispatches registered callbacks and tail-jumps to
+// the saved original, so game behaviour is byte-identical. This catches clicks
+// on BOTH original and injected controls (dispatch is name-based) without
+// hooking the click dispatcher itself.
+//
+// Evidence: kb.exe.asm hover_dispatcher hover_dispatch_label ->
+//   `mov edx,[ebx]; mov edx,[edx+58h]; lea eax,[edi+51h]; push eax; push 1;
+//    mov ecx,ebx; call edx`                               (hover)
+// and click_dispatcher -> `push name; push 0Ch; call [frameVtable+58h]` (click).
+#define UIVT_SLOT_HANDLE_EVENT 0x58
+#define MAX_PATCHED_VTABLES    64
+#define MAX_UI_EVENT_CALLBACKS 16
+
+static KBSE_UiControlEvent_Callback g_uiEventCallbacks[MAX_UI_EVENT_CALLBACKS];
+static int   g_uiEventCallbackCount = 0;
+static DWORD g_patchedVtbl[MAX_PATCHED_VTABLES];
+static DWORD g_patchedOrig[MAX_PATCHED_VTABLES];
+static int   g_patchedVtblCount = 0;
+static bool  g_uiHookInstalled = false;
+static Hook  g_hookUiHover;
+typedef char (__stdcall *UiHoverDispatch_t)(DWORD frame);
+static UiHoverDispatch_t g_uiHoverTramp = NULL;
+
+// Forward declaration (defined below; referenced from the naked wrapper).
+static DWORD __cdecl OnUiControlEvent(int eventCode, const char* controlName, DWORD frame);
+
+// One callback per __try so a faulting plugin cannot starve the others.
+// v18 (unreleased): the frame the event was dispatched in is passed FIRST, so a
+// plugin can synthesize another event in the SAME form (frame->handle_event).
+static void __cdecl DispatchUiEventTo(KBSE_UiControlEvent_Callback cb, void* frame, int eventCode, const char* controlName) {
+    __try {
+        cb(frame, eventCode, controlName);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KBLog("KBSE Core: UI event callback 0x%p faulted (code=0x%X)", cb, eventCode);
+    }
+}
+
+// __cdecl(eventCode, controlName, frame) -> saved original handler.
+// Called from UiHandleEventWrapper; the wrapper stashes the return value into
+// the saved-EAX slot and tail-jumps to it.
+static DWORD __cdecl OnUiControlEvent(int eventCode, const char* controlName, DWORD frame) {
+    DWORD orig = 0;
+    __try {
+        if (frame) {
+            DWORD vt = *(DWORD*)frame;
+            for (int i = 0; i < g_patchedVtblCount; i++) {
+                if (g_patchedVtbl[i] == vt) { orig = g_patchedOrig[i]; break; }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { orig = 0; }
+
+    if ((eventCode == 0xC || eventCode == 0xD) && controlName) {
+        for (int i = 0; i < g_uiEventCallbackCount; i++) {
+            KBSE_UiControlEvent_Callback cb = g_uiEventCallbacks[i];
+            if (cb) DispatchUiEventTo(cb, (void*)frame, eventCode, controlName);
+        }
+    }
+    return orig;
+}
+
+// Installed into frame vtable +0x58. Entry: ECX=frame, [esp+4]=eventCode,
+// [esp+8]=controlName; callee cleans 8 bytes (__thiscall, retn 8).
+// pushad frame map (ESP=S after pushad): [S+24]=ECX(frame), [S+28]=EAX,
+// [S+32]=ret, [S+36]=eventCode, [S+40]=controlName. After each push the
+// original args shift by 4, so both remaining args read at [esp+44].
+static void __declspec(naked) UiHandleEventWrapper() {
+    __asm {
+        pushad
+        // cdecl OnUiControlEvent(eventCode, controlName, frame): push reverse.
+        push dword ptr [esp+24]     // frame (saved ECX)
+        push dword ptr [esp+44]     // controlName (after 1 push)
+        push dword ptr [esp+44]     // eventCode   (after 2 pushes)
+        call OnUiControlEvent
+        add  esp, 12
+        test eax, eax
+        jz   ui_wrapper_no_orig
+        mov  dword ptr [esp+28], eax    // stash orig into saved-EAX slot
+        popad                            // EAX = orig
+        jmp  eax                         // enter original, args untouched
+    ui_wrapper_no_orig:
+        popad
+        xor  eax, eax
+        ret  8                           // not found: return 0, callee-clean
+    }
+}
+
+// Lazily replace a frame vtable's handle_event slot with our wrapper.
+// Called from the hover dispatcher (runs for the active form).
+static void __stdcall MaybePatchFrame(DWORD frame) {
+    DWORD vt = 0;
+    __try {
+        if (!frame) return;
+        vt = *(DWORD*)frame;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!vt) return;
+
+    for (int i = 0; i < g_patchedVtblCount; i++)
+        if (g_patchedVtbl[i] == vt) return;         // already patched
+    if (g_patchedVtblCount >= MAX_PATCHED_VTABLES) return;
+
+    DWORD orig = 0;
+    __try { orig = ((DWORD*)vt)[UIVT_SLOT_HANDLE_EVENT / 4]; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!orig || orig == (DWORD)&UiHandleEventWrapper) return;
+
+    DWORD slotAddr = vt + UIVT_SLOT_HANDLE_EVENT;
+    DWORD pageBase = slotAddr & ~0xFFFu;
+    __try {
+        DWORD oldProtect = 0;
+        if (!VirtualProtect((LPVOID)pageBase, 0x1000, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            KBLog("KBSE Core: UI event vtable protect failed (vtable=0x%X)", vt);
+            return;
+        }
+        ((DWORD*)vt)[UIVT_SLOT_HANDLE_EVENT / 4] = (DWORD)&UiHandleEventWrapper;
+        VirtualProtect((LPVOID)pageBase, 0x1000, oldProtect, &oldProtect);
+        FlushInstructionCache(GetCurrentProcess(), (LPCVOID)slotAddr, 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KBLog("KBSE Core: UI event vtable patch faulted (vtable=0x%X)", vt);
+        return;
+    }
+
+    g_patchedVtbl[g_patchedVtblCount] = vt;
+    g_patchedOrig[g_patchedVtblCount] = orig;
+    g_patchedVtblCount++;
+    KBLog("KBSE Core: UI event vtable patched (vtable=0x%X orig=0x%X total=%d)",
+          vt, orig, g_patchedVtblCount);
+}
+
+// hover_dispatcher (image address 0x668B40) __stdcall(DWORD* frame), retn 4. Plain C hook —
+// Hook::Install patches the entry and hands us the trampoline.
+static char __stdcall HookedUiHoverDispatch(DWORD frame) {
+    MaybePatchFrame(frame);
+    if (!g_uiHoverTramp) return 0;   // trampoline not published (should not happen)
+    return g_uiHoverTramp(frame);
+}
+
+static bool InstallUiControlEventHook() {
+    if (g_uiHookInstalled) return true;
+    HMODULE kbExe = GetModuleHandleA("kb.exe");
+    if (!kbExe) {
+        KBLog("KBSE Core: UI event hook skipped (kb.exe not loaded)");
+        return false;
+    }
+    DWORD base = (DWORD)kbExe;
+    DWORD addr = base - 0x400000 + 0x668B40;   // image address 0x668B40
+    // Prologue: push ebp; mov ebp,esp; and esp,0FFFFFFF8h; sub esp,44h
+    static const BYTE kPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
+    __try {
+        if (memcmp((const void*)addr, kPrologue, sizeof(kPrologue)) != 0) {
+            KBLog("KBSE Core: UI event hook prologue mismatch at 0x%X, not installed", addr);
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KBLog("KBSE Core: UI event hook address 0x%X unreadable, not installed", addr);
+        return false;
+    }
+    // rule 9: publish the trampoline global BEFORE the E9 lands. SEH-guarded
+    // so a fault while patching code pages cannot take down the game.
+    bool installed = false;
+    __try {
+        installed = g_hookUiHover.Install(addr, HookedUiHoverDispatch, (DWORD*)&g_uiHoverTramp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        installed = false;
+    }
+    if (!installed) {
+        KBLog("KBSE Core: UI event hover-dispatch hook INSTALL FAILED");
+        return false;
+    }
+    g_uiHookInstalled = true;
+    KBLog("KBSE Core: UiEvent: hover-dispatch hook installed @0x%X tramp=0x%X",
+          addr, (DWORD)g_uiHoverTramp);
+    return true;
+}
+
+static bool RegisterUiControlEventCallback(KBSE_UiControlEvent_Callback callback) {
+    if (!callback) return false;
+    if (g_uiEventCallbackCount >= MAX_UI_EVENT_CALLBACKS) return false;
+    if (!InstallUiControlEventHook()) return false;
+    g_uiEventCallbacks[g_uiEventCallbackCount++] = callback;
+    KBLog("KBSE Core: UiControlEvent callback registered (total=%d)", g_uiEventCallbackCount);
+    return true;
+}
 
 // ── PeekMessageW hook (v4+) ────────────────────────────────────────────────
-// Forward declaration (defined in the Lua loader section)
+// Forward declaration (defined in the lua_file_loader section)
 static void* ReadGlobalLuaState();
 static KBSE_PeekMessageW_Callback g_peekMsgCallbacks[MAX_CALLBACKS];
 static int g_peekMsgCallbackCount = 0;
@@ -1960,36 +2882,42 @@ static void RegEventPush(int type, DWORD a, DWORD b) {
 enum { REGSRC_UNKNOWN = 0, REGSRC_PEEKMSG = 1, REGSRC_HANDLER = 2, REGSRC_WRAPPER = 3 };
 static DWORD g_lastRegSource = REGSRC_UNKNOWN;
 
-// Once the game's Lua handler dispatch or the Lua function-registration wrapper
-// has fired, ALL Lua registration is driven from those
-// hooks (safe timing: after the game's Lua handler dispatch completes / at the
-// game's own registration point during Lua API init). PeekMessageW is only a
-// ONE-SHOT startup fallback for the main-menu's first VM, because writing the
-// VM from PeekMessageW during save/load / new game (VM teardown/recreation)
-// is what caused the random new-game crashes
+// The game's Lua registration wrapper (lua_register_wrapper) has fired → ALL Lua
+// registration is driven from that hook (safe timing: at the game's own
+// registration point during Lua API init). PeekMessageW is only a ONE-SHOT
+// startup fallback for the main-menu's first VM, because writing the VM from
+// PeekMessageW during save/load / new game (VM teardown/recreation) is what
+// caused the random new-game crashes
 // (see .trellis/tasks/07-31-fix-core-lua-reg-timing).
-static bool g_handlerDispatchFired = false;
-
-// v8.1 canary diagnostics: cumulative fire count, set in OnHandlerDispatch in
-// the SAME function as g_handlerDispatchFired = true (and never reset). If a
-// crash snapshot shows handlerDispatchCount > 0 but handlerDispatchFired == 0,
-// the memory was clobbered to zero by an out-of-bounds write — proving the
-// game side corrupted version.dll's .data section.
-static DWORD g_handlerDispatchCount = 0;
-
-// The Lua function-registration wrapper has fired. Declared here
-// (before CoreDeferredInjectCallback uses it); its hook state lives with the
-// other Lua-hook globals below. Once set, the PeekMessageW fallback is dead
-// and registration is owned by the wrapper hook (safe by construction).
+// Wrapper-only disarm: the handler-dispatch hook (named_handler_dispatch) that used to
+// co-disarm this fallback moved to kbse_crashlog (2026-09-11). That removed the
+// `g_handlerDispatchFired` half of the guard, which was the only thing that kept
+// this path from re-arming on every VM reset — kb.exe recreates its Lua VM IN
+// PLACE on new game / save-load (lua_reg_flush_newgame + lua_api_init_function, see FlushPendingRegs),
+// and g_wrapperFired is false again in that window until the reg wrapper fires
+// (measured 6.7 s late on 2026-10-06 22:17:03 -> 22:17:09). The blind VM write
+// from the message pump during that window is the documented cause of the random
+// new-game/save-load crashes (crash reports carry
+// `LuaReg source: peekmsg_deferred (1)`; EIP in the table-hash walk
+// anim_call_thunk with a garbage return address). The WotN/DarkSide "field-proven"
+// claim does not transfer: those cores do not rebuild the VM in place.
+// Fix (2026-10-06): make the fallback genuinely ONE-SHOT per process, which is
+// what the comment above has always promised. Restores the safety property of
+// the deleted guard without re-adding the handler-dispatch interface dependency.
 static bool g_wrapperFired = false;
+// Set the first time the message-pump fallback runs a registration. After this,
+// the fallback never writes a VM again for the life of the process: every later
+// VM generation is registered from the reg wrapper (REGSRC_WRAPPER) instead.
+static bool g_fallbackUsed = false;
 
 static void CoreDeferredInjectCallback(LPMSG msg, BOOL result) {
     (void)msg; (void)result;
-    // PeekMessageW is now only a one-shot startup fallback: once either safe
-    // trigger (handler dispatch or reg wrapper) has fired, stop writing the VM
-    // from the message pump.
-    if (g_handlerDispatchFired || g_wrapperFired) return;
+    // PeekMessageW is a ONE-SHOT startup fallback: once it has been used, stop
+    // writing the VM from the message pump for good. g_wrapperFired covers the
+    // case where the safe trigger fires before the fallback ever got a chance.
+    if (g_wrapperFired || g_fallbackUsed) return;
     if (g_luaInjected) return;
+    g_fallbackUsed = true;
     g_lastRegSource = REGSRC_PEEKMSG; // crash diagnostics: who wrote the VM
     PostLuaInitReg();
     if (g_luaInjected) {
@@ -2011,7 +2939,7 @@ static void InstallCoreDeferredInject() {
     KBLog("KBSE Core: deferred inject callback registered");
 }
 
-// ── mesh-loading function hook (game mesh loading) ─────────────────────
+// ── mesh_load_hook hook (game mesh loading) ──────────────────────────────────
 static KBSE_Sub828BB0_Callback g_meshLoadCallbacks[MAX_CALLBACKS];
 static int g_meshLoadCallbackCount = 0;
 static Hook g_hook828BB0;
@@ -2036,23 +2964,23 @@ static bool Install828BB0Hook() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) {
-        KBLog("KBSE Core: mesh-loading hook FAILED — no exe module");
+        KBLog("KBSE Core: mesh_load_hook hook FAILED — no exe module");
         return false;
     }
 
-    // mesh-loading function at image base 0x400000
+    // module offset 0x828BB0 at base 0x400000
     DWORD base = (DWORD)kbExe;
     DWORD addr = base - 0x400000 + 0x828BB0;
-    KBLog("KBSE Core: mesh-loading at 0x%X (base=0x%X)", addr, base);
+    KBLog("KBSE Core: mesh_load_hook at 0x%X (base=0x%X)", addr, base);
 
     if (!g_hook828BB0.Install(addr, HookedSub828BB0)) {
-        KBLog("KBSE Core: mesh-loading hook INSTALL FAILED");
+        KBLog("KBSE Core: mesh_load_hook hook INSTALL FAILED");
         return false;
     }
 
     g_real828BB0 = (Sub828BB0_t)g_hook828BB0.trampoline;
     g_meshHookInstalled = true;
-    KBLog("KBSE Core: mesh-loading hook installed");
+    KBLog("KBSE Core: mesh_load_hook hook installed");
     return true;
 }
 
@@ -2061,15 +2989,15 @@ static bool RegisterSub828BB0Callback(KBSE_Sub828BB0_Callback callback) {
     if (g_meshLoadCallbackCount >= MAX_CALLBACKS) return false;
     if (!Install828BB0Hook()) return false;
     g_meshLoadCallbacks[g_meshLoadCallbackCount++] = callback;
-    KBLog("KBSE Core: mesh-loading callback registered (total=%d)", g_meshLoadCallbackCount);
+    KBLog("KBSE Core: mesh_load_hook callback registered (total=%d)", g_meshLoadCallbackCount);
     return true;
 }
 
-// ── mesh-render function hook (game mesh render) ────────────────────────
-// mesh-render function at image base 0x400000.
-// Signature: unsigned int __fastcall mesh-render(void* a1, void* a2)
-// a1 = render context, a2 = mesh pointer (__m128*).
-// Resolves mesh pointer to model name via the model-name hash table.
+// ── mesh_render_hook hook (game mesh render) ──────────────────────────────────
+// mesh_render_hook at module offset 0x407C90 (disassembly image address 0x807C90 at image base 0x400000).
+// Signature: unsigned int __fastcall mesh_render_hook(void* a1, void* a2)
+// a1 = render context, a2 = mesh pointer (__m128* in disassembly).
+// Resolves mesh pointer to model name via mesh_name_hash_table hash table.
 static KBSE_Sub807C90_Callback g_renderCallbacks[MAX_CALLBACKS];
 static int g_renderCallbackCount = 0;
 static Hook g_hook807C90;
@@ -2082,7 +3010,7 @@ static unsigned int __fastcall HookedSub807C90(void* a1, void* a2) {
     // Resolve model name from hash table BEFORE calling trampoline
     // so DIP callbacks (which fire during trampoline) can read it.
     //
-    // a1 = render context (scene node, same as the render-context helper's "this").
+    // a1 = render context (scene node, same as render_context_owner's "this").
     // a2 = RenderEntry* (6× __m128 = 96 bytes), NOT Mesh_c*.
     // Resolution: a1 → *(a1+204) → ctx → *(ctx+536) → meshArray → meshArray[meshIndex] → meshPtr → hash table
     const char* resolvedName = NULL;
@@ -2090,7 +3018,7 @@ static unsigned int __fastcall HookedSub807C90(void* a1, void* a2) {
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
 
     if (kbExe && a1 && a2) {
-        // Step 1: get scene context struct at a1+204 (same layout as the render-context helper's *(this+204))
+        // Step 1: get scene context struct at a1+204 (same layout as render_context_owner's *(this+204))
         DWORD ctx = *(DWORD*)((DWORD)a1 + 204);
         if (ctx) {
             // Step 2: get mesh index from RenderEntry.dword0 (a2[0].m128_i32[0])
@@ -2101,7 +3029,7 @@ static unsigned int __fastcall HookedSub807C90(void* a1, void* a2) {
                 // Step 4: get Mesh_c* pointer from array
                 DWORD meshPtr = ((DWORD*)meshArray)[meshIndex];
                 if (meshPtr) {
-                    // Step 5: look up meshPtr in the model-name hash table
+                    // Step 5: look up meshPtr in mesh_name_hash_table hash table
                     DWORD* table = (DWORD*)((DWORD)kbExe + 0x1947D60);
                     int mask = table[0x1000];
                     if (mask > 0 && mask < 4096) {
@@ -2141,23 +3069,23 @@ static bool Install807C90Hook() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) {
-        KBLog("KBSE Core: mesh-render hook FAILED — no exe module");
+        KBLog("KBSE Core: mesh_render_hook hook FAILED — no exe module");
         return false;
     }
 
-    // mesh-render function at image base 0x400000
+    // image address 0x807C90 at image base 0x400000 → module offset 0x407C90
     DWORD base = (DWORD)kbExe;
     DWORD addr = base - 0x400000 + 0x807C90;
-    KBLog("KBSE Core: mesh-render at 0x%X (base=0x%X)", addr, base);
+    KBLog("KBSE Core: mesh_render_hook at 0x%X (base=0x%X)", addr, base);
 
     if (!g_hook807C90.Install(addr, HookedSub807C90)) {
-        KBLog("KBSE Core: mesh-render hook INSTALL FAILED");
+        KBLog("KBSE Core: mesh_render_hook hook INSTALL FAILED");
         return false;
     }
 
     g_real807C90 = (Sub807C90_t)g_hook807C90.trampoline;
     g_807C90HookInstalled = true;
-    KBLog("KBSE Core: mesh-render hook installed");
+    KBLog("KBSE Core: mesh_render_hook hook installed");
     return true;
 }
 
@@ -2166,12 +3094,12 @@ static bool RegisterSub807C90Callback(KBSE_Sub807C90_Callback callback) {
     if (g_renderCallbackCount >= MAX_CALLBACKS) return false;
     if (!Install807C90Hook()) return false;
     g_renderCallbacks[g_renderCallbackCount++] = callback;
-    KBLog("KBSE Core: mesh-render callback registered (total=%d)", g_renderCallbackCount);
+    KBLog("KBSE Core: mesh_render_hook callback registered (total=%d)", g_renderCallbackCount);
     return true;
 }
 
-// ── Lua file loader function hook (Lua loader) ─────────────────────────
-// Global lua_State* pointer in kb.exe (image base offset).
+// ── lua_file_loader hook (Lua loader) ──────────────────────────────────────────
+// Global lua_State* pointer in kb.exe at module offset 0xFBC5DC.
 static void* ReadGlobalLuaState() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
@@ -2187,8 +3115,8 @@ static DWORD g_luaLoaderTrampoline = 0;
 static bool g_luaLoaderHookInstalled = false;
 
 static void OnLuaLoader_Sub5CE270(void* /*L*/, const char* source) {
-    // NOTE: The first arg from ECX at Lua-file-loader entry is NOT a valid lua_State*.
-    // Lua file loader is a chunk loader, not a Lua API function. Do NOT use it as L.
+    // NOTE: The first arg from ECX at lua_file_loader entry is NOT a valid lua_State*.
+    // lua_file_loader is a chunk loader, not a Lua API function. Do NOT use it as L.
     (void)source;
     for (int i = 0; i < g_luaLoaderCallbackCount; i++) {
         g_luaLoaderCallbacks[i](NULL, source);
@@ -2221,23 +3149,23 @@ static bool InstallLuaLoaderHook() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) {
-        KBLog("KBSE Core: Lua-loader hook FAILED — no exe module");
+        KBLog("KBSE Core: lua_file_loader hook FAILED — no exe module");
         return false;
     }
 
-    // Lua file loader at image base 0x400000
+    // disassembly image address 0x5CE270 at image base 0x400000 → module offset = 0x1CE270
     DWORD base = (DWORD)kbExe;
     DWORD addr = base - 0x400000 + 0x5CE270;
-    KBLog("KBSE Core: Lua-loader at 0x%X (base=0x%X)", addr, base);
+    KBLog("KBSE Core: lua_file_loader at 0x%X (base=0x%X)", addr, base);
 
     if (!g_hookLuaLoader.Install(addr, HookedLuaLoader_Sub5CE270, &g_luaLoaderTrampoline)) {
-        KBLog("KBSE Core: Lua-loader hook INSTALL FAILED");
+        KBLog("KBSE Core: lua_file_loader hook INSTALL FAILED");
         return false;
     }
 
     g_luaLoaderTrampoline = (DWORD)g_hookLuaLoader.trampoline;
     g_luaLoaderHookInstalled = true;
-    KBLog("KBSE Core: Lua-loader hook installed");
+    KBLog("KBSE Core: lua_file_loader hook installed");
     return true;
 }
 
@@ -2252,32 +3180,32 @@ static bool RegisterLuaLoaderCallback(KBSE_Sub5CE270_Callback callback) {
 
 // ── Animation load interception (v10+) ──────────────────────────────────────
 // ModelForm needs per-unit action-name → bsa overrides. The game's animation
-// loader (__fastcall ECX=filename EDX=param) loads a .bsa by name
-// with NO unit context. The play-anim-by-name entry (__thiscall
+// loader (animation_loader, __fastcall ECX=filename EDX=param) loads a .bsa by name
+// with NO unit context. The play-anim-by-name entry (play_anim_by_name, __thiscall
 // ECX=atom body, stack=[actionName, flag, param]) DOES know the unit (atom)
 // and the action being played. So we hook BOTH:
-//   - play-anim entry: record the atom (g_curAnimBody) + action name into a
+//   - play_anim_by_name entry: record the atom (g_curAnimBody) + action name into a
 //     global context (single-threaded game logic, safe).
-//   - animation-loader entry: if we're inside a unit action playback AND a callback
+//   - animation_loader entry: if we're inside a unit action playback AND a callback
 //     wants to override the filename for (body, action), replace ECX (name).
-//   - play-anim exit (after trampoline): clear the context.
+//   - play_anim_by_name exit (after trampoline): clear the context.
 // This scopes the interception to unit animation playback only — other
 // animation loads (effects, UI) pass through untouched.
 static KBSE_AnimLoad_Callback g_animLoadCallbacks[MAX_CALLBACKS];
 static int g_animLoadCallbackCount = 0;
-static Hook g_hookPlayAnim;   // play-anim entry
-static Hook g_hookAnimLoad;   // animation loader
+static Hook g_hookPlayAnim;   // play_anim_by_name
+static Hook g_hookAnimLoad;   // animation_loader
 static DWORD g_playAnimTrampoline = 0;
 static DWORD g_animLoadTrampoline = 0;
 static bool g_playAnimHookInstalled = false;
 static bool g_animLoadHookInstalled = false;
 
-// Current unit-action context (set inside play-anim entry, read in anim loader).
+// Current unit-action context (set inside play_anim_by_name, read in animation_loader).
 static volatile DWORD g_curAnimBody = 0;      // atom body (actor+0x10)
 static volatile DWORD g_curAnimActionPtr = 0; // action name string ptr
 
-// Saved-return LIFO for the play-anim exit stub. play-anim returns via
-// `mov esp,ebp; pop ebp; retn 0Ch` on ALL exits (verified in static analysis), so we can
+// Saved-return LIFO for the play-anim exit stub. play_anim_by_name returns via
+// `mov esp,ebp; pop ebp; retn 0Ch` on ALL exits (verified in disassembly), so we can
 // patch its return slot to land in PlayAnimExitStub, which clears the unit-
 // action context before resuming the caller. A LIFO (instead of a single
 // global) keeps the restore correct if play-anim is ever re-entered.
@@ -2285,7 +3213,7 @@ static volatile DWORD g_curAnimActionPtr = 0; // action name string ptr
 static DWORD g_playAnimRetStack[MAX_PLAY_ANIM_DEPTH];
 static volatile DWORD g_playAnimRetDepth = 0;
 
-// Called at animation-loader entry. Returns the override filename pointer or the
+// Called at animation_loader entry. Returns the override filename pointer or the
 // original name (via *out). True if any callback replaced the name.
 static bool AnimLoadIntercept(char** fileName) {
     if (g_animLoadCallbackCount == 0) return false;
@@ -2298,7 +3226,7 @@ static bool AnimLoadIntercept(char** fileName) {
     return false;
 }
 
-// animation loader: __fastcall(ECX=filename, EDX=param) → EAX. Hook preserves all
+// animation_loader: __fastcall(ECX=filename, EDX=param) → EAX. Hook preserves all
 // registers, optionally swaps the filename arg, calls trampoline.
 static void __declspec(naked) HookedAnimLoad_Sub69C8A0() {
     __asm {
@@ -2327,11 +3255,11 @@ no_replace:
     }
 }
 
-// Called via the patched return slot of play-anim (after its final
+// Called via the patched return slot of play_anim_by_name (after its final
 // `retn 0Ch`). The stack at this point equals the original caller's stack
 // (the 3 args were consumed by retn 0Ch). Pops the saved return address from
 // the LIFO, clears the unit-action context, and resumes the caller. Preserves
-// AL (play-anim returns char in AL) and all callee-saved registers; only
+// AL (play_anim_by_name returns char in AL) and all callee-saved registers; only
 // caller-saved ECX/EDX are used.
 static void __declspec(naked) PlayAnimExitStub() {
     __asm {
@@ -2355,9 +3283,9 @@ stub_empty:
     }
 }
 
-// play-anim: __thiscall(ECX=atom body, stack=[actionName, flag, param]) → char.
+// play_anim_by_name: __thiscall(ECX=atom body, stack=[actionName, flag, param]) → char.
 // At entry: [esp]=ret, [esp+4]=actionName, [esp+8]=flag, [esp+0Ch]=param.
-// (Same layout for the 3 play-anim tail-call thunks.)
+// (Same layout for the 3 tail-call thunks tail_call_thunk_a/tail_call_thunk_b/tail_call_thunk_c.)
 // We record the context, patch the return slot so the function's final
 // `retn 0Ch` lands in PlayAnimExitStub (which clears the context), restore
 // regs, and JMP to the trampoline with the original stack intact.
@@ -2401,15 +3329,15 @@ static bool InstallPlayAnimHook() {
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) return false;
     DWORD base = (DWORD)kbExe;
-    // play-anim entry at image base 0x400000
+    // disassembly image address 0x5A0030 at base 0x400000 → module offset 0x1A0030
     DWORD addr = base - 0x400000 + 0x5A0030;
     if (!g_hookPlayAnim.Install(addr, HookedPlayAnim_Sub5A0030, &g_playAnimTrampoline)) {
-        KBLog("KBSE Core: play-anim hook INSTALL FAILED");
+        KBLog("KBSE Core: play_anim_by_name hook INSTALL FAILED");
         return false;
     }
     g_playAnimTrampoline = (DWORD)g_hookPlayAnim.trampoline;
     g_playAnimHookInstalled = true;
-    KBLog("KBSE Core: play-anim hook installed (play-anim context)");
+    KBLog("KBSE Core: play_anim_by_name hook installed (play-anim context)");
     return true;
 }
 
@@ -2419,15 +3347,15 @@ static bool InstallAnimLoadHook() {
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) return false;
     DWORD base = (DWORD)kbExe;
-    // animation loader at image base 0x400000
+    // disassembly image address 0x69C8A0 at base 0x400000 → module offset 0x29C8A0
     DWORD addr = base - 0x400000 + 0x69C8A0;
     if (!g_hookAnimLoad.Install(addr, HookedAnimLoad_Sub69C8A0, &g_animLoadTrampoline)) {
-        KBLog("KBSE Core: animation-loader hook INSTALL FAILED");
+        KBLog("KBSE Core: animation_loader hook INSTALL FAILED");
         return false;
     }
     g_animLoadTrampoline = (DWORD)g_hookAnimLoad.trampoline;
     g_animLoadHookInstalled = true;
-    KBLog("KBSE Core: animation-loader hook installed (anim load intercept)");
+    KBLog("KBSE Core: animation_loader hook installed (anim load intercept)");
     return true;
 }
 
@@ -2441,7 +3369,7 @@ static bool RegisterAnimLoadCallback(KBSE_AnimLoad_Callback callback) {
     return true;
 }
 
-// ── game abort routine hook (game unified abort) ──────────────────────────
+// ── game_abort_routine hook (game unified abort) ────────────────────────────────
 // Game's controlled-abort routine: __cdecl varargs, NEVER returns (_exit).
 // Every "Application aborted!" popup goes through it. Controlled aborts do
 // NOT raise an exception, so VEH stays silent — this hook is the only
@@ -2481,7 +3409,7 @@ static void __declspec(naked) HookedGameAbort() {
 static bool InstallGameAbortHook() {
     if (g_abortHookInstalled) return true;
 
-    // Game-only hook (kb.exe-specific RVA). Under editor.exe (KBEE) this does
+    // Game-only hook (kb.exe-specific module offset). Under editor.exe (KBEE) this does
     // not exist — skip cleanly instead of attempting and failing.
     if (kbse_host::DetectHostVariant() == kbse_host::VariantKBEE) {
         return false;
@@ -2490,18 +3418,18 @@ static bool InstallGameAbortHook() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) {
-        KBLog("KBSE Core: game abort hook FAILED — no exe module");
+        KBLog("KBSE Core: game_abort_routine hook FAILED — no exe module");
         return false;
     }
 
-    // abort routine at image base 0x400000 (use the image-base address, not
-    // the relative address, in the base formula or the address underflows below the module).
+    // disassembly image address 0x69d1f0 at image base 0x400000 (module offset 0x29d1f0). Use the image address, not
+    // the module offset, in the base formula or the address underflows below the module.
     DWORD base = (DWORD)kbExe;
     DWORD addr = base - 0x400000 + 0x69d1f0;
-    KBLog("KBSE Core: game abort (abort routine) at 0x%X (base=0x%X)", addr, base);
+    KBLog("KBSE Core: game abort (game_abort_routine) at 0x%X (base=0x%X)", addr, base);
 
     if (!g_hookAbort.Install(addr, HookedGameAbort, &g_abortTrampoline)) {
-        KBLog("KBSE Core: game abort hook INSTALL FAILED");
+        KBLog("KBSE Core: game_abort_routine hook INSTALL FAILED");
         return false;
     }
 
@@ -2520,7 +3448,7 @@ static bool RegisterGameAbortCallback(KBSE_GameAbort_Callback callback) {
     return true;
 }
 
-// ── game log-dispatch routine hook (game log dispatch) ────────────────────
+// ── game_log_dispatch hook (game log dispatch) ────────────────────────────────
 // Formats a log line and dispatches it to sinks; Lua load/execute errors and
 // warnings all go through it. __cdecl varargs, DOES return normally.
 // Entry layout: [esp]=ret, [esp+4]=fmt, [esp+8..]=varargs.
@@ -2557,7 +3485,7 @@ static void __declspec(naked) HookedGameLog() {
 static bool InstallGameLogHook() {
     if (g_gameLogHookInstalled) return true;
 
-    // Game-only hook (kb.exe-specific RVA). Under editor.exe (KBEE) this does
+    // Game-only hook (kb.exe-specific module offset). Under editor.exe (KBEE) this does
     // not exist — skip cleanly instead of attempting and failing.
     if (kbse_host::DetectHostVariant() == kbse_host::VariantKBEE) {
         return false;
@@ -2566,17 +3494,17 @@ static bool InstallGameLogHook() {
     HMODULE kbExe = GetModuleHandleA("kb.exe");
     if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
     if (!kbExe) {
-        KBLog("KBSE Core: game log hook FAILED — no exe module");
+        KBLog("KBSE Core: game_log_dispatch hook FAILED — no exe module");
         return false;
     }
 
-    // log-dispatch routine at image base 0x400000.
+    // disassembly image address 0x69d3f0 at image base 0x400000 (module offset 0x29d3f0).
     DWORD base = (DWORD)kbExe;
     DWORD addr = base - 0x400000 + 0x69d3f0;
-    KBLog("KBSE Core: game log (log-dispatch routine) at 0x%X (base=0x%X)", addr, base);
+    KBLog("KBSE Core: game log (game_log_dispatch) at 0x%X (base=0x%X)", addr, base);
 
     if (!g_hookGameLog.Install(addr, HookedGameLog, &g_gameLogTrampoline)) {
-        KBLog("KBSE Core: game log hook INSTALL FAILED");
+        KBLog("KBSE Core: game_log_dispatch hook INSTALL FAILED");
         return false;
     }
 
@@ -2711,35 +3639,30 @@ static bool GetCrashSnapshots(char* out, int outSize) {
 }
 
 // ── Game Lua init hook (v6+) ────────────────────────────────────────────
-// Hooks the Lua API initialization function.
+// Hooks lua_api_init_function (module offset 0x1CE6F0), the Lua API initialization function.
 // After all game registrations complete, adds our function to GAME. module.
 #define GAME_LUA_INIT_RVA 0x1CE703  // xor ebx,ebx; push ebx; push eax; push ecx (5 abs bytes)
-#define REGISTER_FUNC_RVA      0x41D950  // REGISTER_FUNC helper (core __fastcall)
-#define REGISTER_WRAPPER_RVA   0x2999A0  // function-registration wrapper (wrapper __thiscall)
-#define GAME_BASE_STRUCT_RVA  0x017A3F24 // game base-struct pointer; relative to image base 0x400000
-
-// Game's Lua handler dispatch: fires at known-safe points AFTER
-// the Lua VM is fully initialized and the handler execution completes (startup,
-// after save/load, gameplay events). Used as the safe trigger for Lua function
-// registration instead of PeekMessageW (which fires at ARBITRARY points during
-// VM teardown/recreation on new game). Static-analysis signature (verified):
-//   _DWORD *__stdcall LuaHandlerDispatch(int a1, _DWORD *a2, LPCWCH eventName, int **a4)
-//   → 4 stack args, callee cleans 16 bytes (retn 10h). eventName is WIDE.
-#define HANDLER_DISPATCH_VA 0x004CFE50 // Lua handler dispatch at image base 0x400000
+#define REGISTER_FUNC_RVA      0x41D950  // lua_register_func_core (core __fastcall)
+#define REGISTER_WRAPPER_RVA   0x2999A0  // lua_register_wrapper (wrapper __thiscall)
+#define GAME_BASE_STRUCT_RVA  0x017A3F24 // decompiler: world_root_slot, module offset = image address - 0x400000
 
 // Lua VM helper function RVAs (__fastcall: ecx=vm_state, edx=param)
-#define PUSH_STR_RVA   0x2BD0E0  // push-string helper: push string at EDX onto VM stack
-#define LOOKUP_RVA     0x2BD260  // lookup helper: replace key at stack top with _G[key] (-10001)
-#define TYPE_RVA       0x2BCBF0  // type-tag helper: return type tag of value at index EDX (-1=top)
-#define POP_RVA        0x2BCA90  // pop helper: pop -EDX elements (EDX=-1 pops 1)
+#define PUSH_STR_RVA   0x2BD0E0  // lua_push_string: push string at EDX onto VM stack
+#define LOOKUP_RVA     0x2BD260  // lua_global_lookup: replace key at stack top with _G[key] (-10001)
+#define TYPE_RVA       0x2BCBF0  // lua_type_of_value: return type tag of value at index EDX (-1=top)
+#define POP_RVA        0x2BCA90  // lua_settop: lua_settop. EDX<0 is relative:
+                                 //   top += EDX*8 + 8 → pop k passes EDX = -(k+1)
+                                 //   (so EDX=-2 pops 1 element; EDX=-1 is a no-op)
+#define CALL_FN_RVA    0x299DE0  // lua_call_function: ECX=&vm, stack=[nresults, argCount],
+                                 //   retn 8 (callee cleans). argCount pushed LAST.
 
 // Lua VM low-level helpers (ecx=vm_state directly, no internal-state dependency)
-#define GET_ARG_COUNT_LL_RVA  0x2BCA80  // low-level arg-count helper: (ecx=vm_state) → eax = arg count
-#define READ_STR_ARG_LL_RVA   0x2BCE90  // low-level string-arg reader: (ecx=vm_state, edx=index) → eax = char*
-#define READ_NUM_ARG_LL_RVA   0x2BCE10  // low-level numeric-arg reader: (ecx=vm_state, edx=index) → eax = float
+#define GET_ARG_COUNT_LL_RVA  0x2BCA80  // lua_get_arg_count_ll: (ecx=vm_state) → eax = arg count
+#define READ_STR_ARG_LL_RVA   0x2BCE90  // lua_read_string_arg: (ecx=vm_state, edx=index) → eax = char*
+#define READ_NUM_ARG_LL_RVA   0x2BCE10  // lua_read_number_arg: (ecx=vm_state, edx=index) → eax = float
 
 // Crash diagnostics — last validated mainGameObj (from ResolveVMState) and the
-// registration-wrapper fire count. Used to distinguish "registered during object rebuild"
+// lua_register_wrapper fire count. Used to distinguish "registered during object rebuild"
 // from a stable-generation flush in the crash report.
 static DWORD g_lastMainGameObj = 0;
 static DWORD g_regWrapperCallCount = 0;
@@ -2764,28 +3687,27 @@ static bool g_luaInitHooked = false;
 static DWORD g_savedGameObj = 0;
 static DWORD g_resolvedVMState = 0;
 
-// The Lua function-registration wrapper hook: the game's wrapper that registers
-// C functions into the Lua VM. It is called ONLY from the Lua API init function
-// on every VM rebuild (new game / save-load), never during gameplay / object
-// construction
+// lua_register_wrapper (module offset 0x2999A0) hook: the game's Lua function-registration
+// wrapper. It is called ONLY from lua_api_init_function (Lua API init) on every VM
+// rebuild (new game / save-load), never during gameplay / object construction
 // — so flushing our registrations from it is safe BY CONSTRUCTION, unlike the
 // PeekMessageW path which fired during VM teardown/recreation.
 static Hook g_hookRegWrapper;
 static DWORD g_regWrapperRegFn = 0; // base + REGISTER_FUNC_RVA; set on install
-// vm_state captured from the game's own registration wrapper on each
+// vm_state captured from the game's own registration wrapper (lua_register_wrapper) on each
 // fire. This is the EXACT VM the game registers into at that moment — more reliable
 // than ResolveVMState's global chain, which can be transiently invalid (stale
-// mainGameObj) during game-object swap at the Lua API init time.
+// mainGameObj) during game-object swap at lua_api_init_function time.
 static DWORD g_wrapperVmState = 0;
 
-// Unified registration entry for the handler-dispatch and reg-wrapper hooks.
-// No-op once the current VM generation is already injected; HookedLuaInit
-// resets g_luaInjected per generation so each game_start re-registers once.
-// regSource records WHICH hook drove the flush for the crash report. It is
-// written only when an actual registration is attempted — a no-op trigger
-// (g_luaInjected already set) must not mislabel the last real VM writer
-// (e.g. a wrapper flush followed by a no-op handler dispatch would otherwise
-// report handler_dispatch even though the wrapper wrote the VM).
+// Unified registration entry for the reg-wrapper hook (and the PeekMessageW
+// one-shot fallback). No-op once the current VM generation is already injected;
+// HookedLuaInit resets g_luaInjected per generation so each game_start
+// re-registers once. regSource records WHICH hook drove the flush for the
+// crash report. It is written only when an actual registration is attempted —
+// a no-op trigger (g_luaInjected already set) must not mislabel the last real
+// VM writer. REGSRC_HANDLER is kept in the enum (harmless, never set anymore —
+// the handler-dispatch hook moved to kbse_crashlog 2026-09-11).
 static void TryRegister(int regSource) {
     if (g_luaInjected) return;
     g_lastRegSource = regSource; // crash diagnostics: who wrote the VM
@@ -2807,8 +3729,9 @@ static bool IsUsablePtr(DWORD ptr) {
     return ptr > 0x10000 && ptr < 0x7FFFFFFF;
 }
 
-// Resolve VM state pointer from kb.exe's gamebase-struct global (image base offset)
-// gameState+0x18 == m_pLuaVM address (the custom VM state)
+// Resolve VM state pointer from kb.exe's game-settings global slot
+// (GAME_BASE_STRUCT_RVA 0x17A3F24 = decompiler world_root_slot, a image address not an module offset), then
+// walk mainGameObj+0x14 -> vm_state at +0x18.
 // Only caches g_resolvedVMState when the whole chain validates, so a bad state
 // is re-resolved fresh on the next PeekMessageW round instead of being reused.
 static bool ResolveVMState() {
@@ -2820,7 +3743,7 @@ static bool ResolveVMState() {
 
     DWORD baseStruct = 0, mainGameObj = 0, vmState = 0;
     __try {
-        // Correct path: baseStruct → mainGameObj → vmState (at offsets identified by static analysis)
+        // Correct path: baseStruct → mainGameObj → vmState (at offsets identified by disassembly analysis)
         baseStruct = *(DWORD*)(base + GAME_BASE_STRUCT_RVA);
         if (!IsUsablePtr(baseStruct)) return false;
         mainGameObj = *(DWORD*)(baseStruct + 0x14);
@@ -2843,6 +3766,111 @@ static bool ResolveVMState() {
     g_lastMainGameObj = mainGameObj; // crash diagnostics — last validated object
     KBLog("KBSE Core: VM state resolved: 0x%X (baseStruct=0x%X, mainGameObj=0x%X)", vmState, baseStruct, mainGameObj);
     return true;
+}
+
+// ── CallLuaGlobal (v18) ────────────────────────────────────────────────────
+// Invoke a Lua global function by name with no args / no results. Core owns all
+// VM interaction so a plugin (e.g. buttonframework) can run a Lua global
+// immediately from the UI control-event callback without touching lua_State*.
+//
+// Uses the safe LOOKUP + CALL_FN sequence — deliberately NOT ENTER_FUNC /
+// CALL_HANDLER / EXIT_FUNC (those manipulate the VM frame chain and corrupt
+// save/load when called from outside a Lua C function). Helper RVAs:
+//   PUSH_STR  0x2BD0E0  __fastcall(ecx=vm, edx=str)        push string
+//   LOOKUP    0x2BD260  __fastcall(ecx=vm, edx=-10001)     TOS key -> _G[key]
+//   TYPE      0x2BCBF0  __fastcall(ecx=vm, edx=-1) -> tag  TOS type (6=function)
+//   CALL_FN   0x299DE0  ECX=&vm, stack=[nresults, argCount], retn 8
+//   SETTOP    0x2BCA90  __fastcall(ecx=vm, edx=n)          lua_settop
+//
+// Stack effect (relative to entry): +1 (name) → LOOKUP keeps 1 → a function is
+// consumed by CALL_FN(0,0) (balanced); a non-function is dropped with settop.
+//
+// SEH: on any fault the VM stack top is restored from the pre-call snapshot and
+// 0 is returned. Intended caller = the UI control-event callback (interactive
+// main thread, normal game execution). Do NOT call from a PeekMessageW /
+// save-load context — see lua-vm-calling-convention.md.
+//
+// NOTE (2026-09-20): a Lua error raised INSIDE the called function longjmps out
+// of CALL_FN past this frame — our __except is NOT entered, so the post-call
+// code (and its stack-top restore) may never run. That is engine behaviour; this
+// function cannot intercept it. Only pre-call faults (PUSH_STR/LOOKUP/TYPE) are
+// catchable by the SEH block below.
+static int CallLuaGlobalImpl(const char* name) {
+    if (!name || !name[0]) return 0;
+
+    HMODULE kbExe = GetModuleHandleA("kb.exe");
+    if (!kbExe) return 0;
+    if (!ResolveVMState()) return 0;
+    DWORD vm = g_resolvedVMState;
+    if (!vm) return 0;
+
+    DWORD base    = (DWORD)kbExe;
+    DWORD pushStr = base + PUSH_STR_RVA;
+    DWORD lookup  = base + LOOKUP_RVA;
+    DWORD typeFn  = base + TYPE_RVA;
+    DWORD callFn  = base + CALL_FN_RVA;
+    DWORD settop  = base + POP_RVA;
+
+    volatile DWORD savedTop = 0;
+    volatile int   result   = 0;
+
+    __try {
+        savedTop = *(DWORD*)(vm + 8);   // VM value-stack top
+
+        // 1. Push the global's name onto the VM stack.
+        __asm {
+            mov edx, name
+            mov ecx, vm
+            call dword ptr [pushStr]
+        }
+        // 2. LOOKUP(edx=-10001) replaces TOS with _G[name].
+        //    index -10001 = globals table (lua_globals_lookup: edx == -10001 -> vm+0x40 = _G;
+        //    all 18 game LOOKUP sites + CALL_HANDLER use it; 0 (top-of-stack-as-key)
+        //    resolves the slot ABOVE TOS -> nil -> CALL_FN on nil (2026-09-20)).
+        __asm {
+            mov edx, 0FFFFD8EFh
+            mov ecx, vm
+            call dword ptr [lookup]
+        }
+
+        // 3. TOS must be a function (type tag 6).
+        //    -1 = TOS type (game's CALL_HANDLER uses -1, not 0: edx<=0 indexes via
+        //    lua_globals_lookup, so -1 -> TOS. edx=0 -> the empty slot above TOS).
+        DWORD tag = 0;
+        __asm {
+            or edx, 0FFFFFFFFh
+            mov ecx, vm
+            call dword ptr [typeFn]
+            mov tag, eax
+        }
+
+        if (tag == 6) {
+            // 4. CALL_FN(&vm, nresults=0, argCount=0) — retn 8 cleans the args.
+            //    The function slot is consumed, no result pushed → stack balanced.
+            DWORD vmAddr = vm;
+            __asm {
+                push 0                      // nresults  (pushed first)
+                push 0                      // argCount  (pushed second)
+                lea ecx, vmAddr
+                call dword ptr [callFn]
+            }
+            result = 1;
+        } else {
+            // 5. Not a function (nil): drop the looked-up value.
+            __asm {
+                mov edx, -2                 // -(1+1) → pop 1 element
+                mov ecx, vm
+                call dword ptr [settop]
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Restore the VM stack top so a fault mid-sequence leaves no residue.
+        __try {
+            if (vm && savedTop) *(DWORD*)(vm + 8) = savedTop;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { /* best effort */ }
+        result = 0;
+    }
+    return result;
 }
 
 // Saved registrations (persist after flush for re-reg on save-load)
@@ -2915,8 +3943,8 @@ static char g_callNames[MAX_LUA_REGS][96];
 static BYTE* g_thunkPool = NULL;
 static int g_thunkCount = 0;
 
-// Custom-VM opcode operand-mode table (36 opcodes; used by
-// the game's own getobjname backward walk helpers). Bit meanings
+// Custom-VM opcode operand-mode table (kb.exe vm_opcode_operand_mode_table, 36 opcodes; used by
+// the game's own getobjname backward walk, getobjname_walk_a/getobjname_walk_b). Bit meanings
 // (from that walk):
 //   bits0-1 : instruction format (0=iABC, 1=iABx, 2=iAsBx, 3=iAx)
 //   bit2(4) : B is a register operand
@@ -2945,7 +3973,7 @@ static void LuaCallerCopyStr(char* out, int outSize, const char* chars) {
 }
 
 // BEST-EFFORT recovery of the calling Lua function's NAME from the caller's
-// caller's instruction stream (the game's getobjname backward walk,
+// caller's instruction stream (the game's getobjname, getobjname_walk_b/getobjname_walk_a,
 // simplified + bounded): ci_t = the caller function's CallInfo (e.g.
 // special_demoness_pentagramm); walk to ci_t-0x18 (the enclosing chunk), decode
 // its CALL instruction (opcode 0x19/0x1A, A = the function register), then walk
@@ -3123,6 +4151,97 @@ static bool LuaCallerInfo(DWORD vm, char* out, int outSize, const char* callName
     return true;
 }
 
+// ── Full Lua stack dump (crash-time, Q1) ────────────────────────────────────
+// Walks the custom VM's whole CallInfo chain (baseCi → ci) at crash time and
+// prints every Lua frame as "name [file:line]". Unlike the "Last Lua calls"
+// ring (only core-registered thunks), this reads the LIVE VM stack — battle
+// scripts that call game functions directly are visible here. Newest frame
+// first (ci down to baseCi), C frames skipped (no source info). Crash-safe:
+// fixed buffers, no heap, no locks; every game read SEH-guarded. Returns bytes
+// written (0 if no Lua frames / unusable VM).
+static int LuaStackDump(DWORD vm, char* out, int outSize) {
+    if (!out || outSize < 64) return 0;
+    out[0] = 0;
+    DWORD ci = 0, baseCi = 0;
+    __try {
+        ci = *(DWORD*)(vm + 0x14);       // current CallInfo
+        baseCi = *(DWORD*)(vm + 0x28);   // first CallInfo
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    if (!ci || !baseCi || ci < baseCi + 0x18) return 0;
+
+    int pos = 0;
+    int shown = 0;
+    for (DWORD f = ci; f >= baseCi + 0x18 && shown < 32 && pos < outSize - 160; f -= 0x18) {
+        char line[140];
+        line[0] = 0;
+        __try {
+            DWORD flags = *(DWORD*)(f + 0x08);
+            if (flags & 1) continue;                 // C frame — skip
+            DWORD cfb = *(DWORD*)(f + 0x00);
+            if (!cfb || !IsUsablePtr(cfb)) continue;
+            DWORD cl = *(DWORD*)(cfb - 4);
+            if (!cl || !IsUsablePtr(cl)) continue;
+            if (*(BYTE*)(cl + 0x06) != 0) continue;  // C closure — skip
+            DWORD proto = *(DWORD*)(cl + 0x0C);
+            if (!proto || !IsUsablePtr(proto)) continue;
+
+            // Source file (reliable)
+            char file[96]; file[0] = 0;
+            DWORD src = *(DWORD*)(proto + 0x20);
+            if (src && IsUsablePtr(src)) {
+                const char* fsrc = (const char*)(src + 0x10);
+                if (*fsrc == '@' || *fsrc == '=') fsrc++;
+                size_t flen = strnlen(fsrc, sizeof(file) - 1);
+                if (flen > 0) { memcpy(file, fsrc, flen); file[flen] = 0; }
+            }
+
+            // Current line (reliable)
+            DWORD pc = 0;
+            if (flags & 2) {
+                DWORD ppc = *(DWORD*)(f + 0x10);
+                if (ppc && IsUsablePtr(ppc)) pc = *(DWORD*)ppc;
+            } else {
+                pc = *(DWORD*)(f + 0x0C);
+            }
+            DWORD code = *(DWORD*)(proto + 0x0C);
+            DWORD lineinfo = *(DWORD*)(proto + 0x14);
+            int ln = 0;
+            if (code && pc >= code && lineinfo) {
+                int idx = ((int)(pc - code) >> 2) - 1;
+                if (idx >= 0) ln = *(int*)(lineinfo + idx * 4);
+            }
+
+            // Function name (best effort)
+            char name[96]; name[0] = 0;
+            if (f >= baseCi + 0x18) {
+                LuaCallerName(f, baseCi, name, sizeof(name));
+            }
+
+            if (name[0]) {
+                if (ln > 0) snprintf(line, sizeof(line), "  [%d] %s [%s:%d]\r\n", shown, name, file, ln);
+                else        snprintf(line, sizeof(line), "  [%d] %s [%s]\r\n",     shown, name, file);
+            } else if (file[0]) {
+                if (ln > 0) snprintf(line, sizeof(line), "  [%d] [%s:%d]\r\n", shown, file, ln);
+                else        snprintf(line, sizeof(line), "  [%d] [%s]\r\n",     shown, file);
+            } else {
+                snprintf(line, sizeof(line), "  [%d] (Lua frame)\r\n", shown);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (line[0]) {
+            int n = (int)strlen(line);
+            if (pos + n >= outSize - 1) break;
+            memcpy(out + pos, line, n);
+            pos += n;
+            shown++;
+        }
+    }
+    if (shown == 0) return 0;
+    out[pos] = 0;
+    return pos;
+}
+
 // Logged once (not per-call) on the first successful caller-info capture.
 static bool g_luaCallerCaptureLogged = false;
 
@@ -3192,7 +4311,7 @@ static void FlushPendingRegs() {
 
     // Register the whole saved set. HookedLuaInit resets g_luaInjected and
     // g_resolvedVMState on EVERY Lua init — the game resets its VM in place
-    // (Lua VM init + Lua API init) on new game / save-load, so each flush here
+    // (lua_reg_flush_newgame + lua_api_init_function) on new game / save-load, so each flush here
     // targets one fresh VM generation and re-registration is required. The
     // merge above guarantees each (table,name,func) is registered at most once
     // per flush.
@@ -3347,15 +4466,11 @@ static bool GetLuaRegCrashState(char* out, int outSize) {
         REG_STATE_ADDLN("Last mainGameObj:    0x%08lX\r\n", g_lastMainGameObj);
         REG_STATE_ADDLN("Saved gameObj:       0x%08lX\r\n", g_savedGameObj);
         REG_STATE_ADDLN("luaInjected:          %d\r\n", g_luaInjected ? 1 : 0);
-        REG_STATE_ADDLN("handlerDispatchFired: %d\r\n", g_handlerDispatchFired ? 1 : 0);
         REG_STATE_ADDLN("wrapperFired:         %d\r\n", g_wrapperFired ? 1 : 0);
         REG_STATE_ADDLN("disableLuaReg:        %d\r\n", g_disableLuaReg ? 1 : 0);
         REG_STATE_ADDLN("regWrapperCallCount:  %lu\r\n", g_regWrapperCallCount);
-        // v8.1 canary diagnostics. handlerDispatchCount is only-increment (never
-        // reset); if it is > 0 while handlerDispatchFired == 0 above, the bool was
-        // clobbered to zero by an out-of-bounds write. The canary region scan then
-        // independently proves whether version.dll's .data section is corrupted.
-        REG_STATE_ADDLN("handlerDispatchCount: %lu\r\n", g_handlerDispatchCount);
+        // v8.1 canary diagnostics — independent .data-corruption proof for
+        // version.dll (any byte != CANARY_FILL = out-of-bounds write).
         {
             int canaryBad = -1;
             if (!g_canaryFilled) {
@@ -3421,6 +4536,54 @@ static bool GetLuaRegCrashState(char* out, int outSize) {
                 REG_STATE_ADDLN("  (no Lua calls recorded)\r\n");
             }
         }
+        // Full Lua stack at crash time (Q1): walks the LIVE VM CallInfo chain
+        // (baseCi → ci). Catches frames that never touch a core-registered thunk
+        // (e.g. battle scripts calling game functions directly), which the ring
+        // above cannot see. Skipped entirely when no Lua frames are resolvable.
+        //
+        // VM selection: prefer g_resolvedVMState (the last successfully
+        // validated VM), but fall back to g_wrapperVmState — the EXACT VM the
+        // game registered into at the last lua_register_wrapper fire. The resolved
+        // pointer can be 0 at battle time: HookedLuaInit zeroes it on every Lua
+        // init, and the handler-dispatch re-resolve (global base-chain) fails
+        // during battle when the chain is transiently invalid — precisely why
+        // the wrapper path exists. g_wrapperVmState is NOT reset by
+        // HookedLuaInit, so it still holds the current battle VM.
+        REG_STATE_ADDLN("Lua stack at crash:\r\n");
+        {
+            DWORD crashVM = g_resolvedVMState;
+            const char* vmSrc = "resolved";
+            if (!crashVM && IsUsablePtr(g_wrapperVmState)) {
+                crashVM = g_wrapperVmState;
+                vmSrc = "wrapper";
+            }
+            REG_STATE_ADDLN("  vm=0x%08lX (%s)\r\n", crashVM, vmSrc);
+            char stackBuf[2048];
+            int n = 0;
+            __try {
+                n = LuaStackDump(crashVM, stackBuf, (int)sizeof(stackBuf));
+            } __except (EXCEPTION_EXECUTE_HANDLER) { n = 0; }
+            if (n > 0 && pos < outSize - 64) {
+                int cp = (n < outSize - pos - 64) ? n : (outSize - pos - 64);
+                if (cp > 0) { memcpy(out + pos, stackBuf, cp); pos += cp; }
+            } else {
+                // Empty dump. Distinguish "VM idle at crash (no active CallInfo
+                // — native post-callback processing)" from "walk hit a bad frame".
+                // Report the raw chain pointers so a future crash proves which.
+                DWORD dbgCi = 0, dbgBaseCi = 0;
+                __try {
+                    dbgCi = *(DWORD*)(crashVM + 0x14);
+                    dbgBaseCi = *(DWORD*)(crashVM + 0x28);
+                } __except (EXCEPTION_EXECUTE_HANDLER) { }
+                if (dbgCi || dbgBaseCi)
+                    REG_STATE_ADDLN("  (no Lua frames at crash; ci=0x%08lX baseCi=0x%08lX)\r\n", dbgCi, dbgBaseCi);
+                else
+                    REG_STATE_ADDLN("  (no Lua frames at crash; vm idle)\r\n");
+            }
+        }
+        // Recent Lua handler dispatches: moved to kbse_crashlog (2026-09-11) —
+        // that plugin owns the named_handler_dispatch detour, its ring, and the report
+        // section; keeping an empty section here would mislead crash triage.
         #undef REG_STATE_ADDLN
         if (pos >= outSize) pos = outSize - 1;
         out[pos] = 0;
@@ -3538,21 +4701,21 @@ static bool InstallLuaInitHook() {
     return true;
 }
 
-// ── Reg wrapper hook — safe-by-construction Lua registration ──
+// ── Reg wrapper hook (lua_register_wrapper) — safe-by-construction Lua registration ──
 // The game's own Lua function-registration wrapper: called ONLY from
-// Lua API init (Lua API init) during VM rebuild on new game / save-load, never
+// lua_api_init_function (Lua API init) during VM rebuild on new game / save-load, never
 // during gameplay. Hooking it puts our registration at the game's own safe
 // registration point (same call convention, same VM lifetime window) instead
 // of the PeekMessageW message pump, which fired at arbitrary points during VM
 // teardown/recreation and caused the random new-game crashes.
 static void OnRegWrapperFire() {
     g_wrapperFired = true; // permanently disable the PeekMessageW fallback
-    g_regWrapperCallCount++; // crash diagnostics: wrapper fire count
-    KBLog("KBSE Core: reg wrapper fired");
+    g_regWrapperCallCount++; // crash diagnostics: lua_register_wrapper fire count
+    KBLog("KBSE Core: reg wrapper fired (lua_register_wrapper)");
     __try {
         // Prefer the wrapper's own vm_state (the exact VM the game registers into)
         // as the flush target. Bypasses ResolveVMState's global chain, which can be
-        // transiently invalid during game-object swap at Lua-API-init time — a stale
+        // transiently invalid during game-object swap at lua_api_init_function time — a stale
         // mainGameObj made it fail silently, leaving the new VM generation
         // unregistered (symptom: Game.uiDelByPos nil in on_ui_load.lua). Once set,
         // ResolveVMState short-circuits and FlushPendingRegs targets the right VM.
@@ -3564,7 +4727,7 @@ static void OnRegWrapperFire() {
     }
 }
 
-// reg wrapper: __thiscall(ecx=this, stack=[table, entry]) → vm_state = *this.
+// lua_register_wrapper: __thiscall(ecx=this, stack=[table, entry]) → vm_state = *this.
 // Replicates the original 21-byte body (REGISTER_FUNC with the caller's args,
 // preserving the game's own registration), then fires OnRegWrapperFire.
 // Stack on entry: [ret, table, entry]. After call [regFn] (retn 8) it is back
@@ -3578,7 +4741,7 @@ static void __declspec(naked) HookedRegWrapper() {
         mov dword ptr [g_wrapperVmState], ecx   ; capture the exact VM being registered into
         push 0
         push eax
-        call dword ptr [g_regWrapperRegFn]   ; REGISTER_FUNC helper, retn 8 cleans its own 8
+        call dword ptr [g_regWrapperRegFn]   ; lua_register_func_core, retn 8 cleans its own 8
         pushad
         pushfd
         call OnRegWrapperFire
@@ -3595,7 +4758,7 @@ static bool InstallRegWrapperHook() {
     if (!kbExe) return false;
     DWORD base = (DWORD)kbExe;
     DWORD addr = base + REGISTER_WRAPPER_RVA;
-    KBLog("KBSE Core: reg wrapper at 0x%X, hooking", addr);
+    KBLog("KBSE Core: reg wrapper (lua_register_wrapper) at 0x%X, hooking", addr);
     // Set the REGISTER_FUNC target BEFORE Install: if the game fires the hook
     // in the window between Install() and this assignment, HookedRegWrapper
     // would call [g_regWrapperRegFn] = 0 (NULL call-through AV). With the
@@ -3611,94 +4774,11 @@ static bool InstallRegWrapperHook() {
     return true;
 }
 
-// ── Handler dispatch hook (handler-dispatch function) — safe Lua registration trigger ──
-// This hook replaces PeekMessageW as the driver for PostLuaInitReg; the
-// is the game's Lua handler dispatcher (handlers.txt events). It is called at
-// known-safe points: after all Lua scripts are initialized at startup, after
-// save/load (new Lua VM fully initialized), and during gameplay. Registering
-// our C functions right after the handler dispatch completes avoids writing
-// the VM while it is being serialized/deserialized (the PeekMessageW re-entrancy
-// race that caused random new-game crashes).
-//
-// NOTE: The installed hook must be installed from a BACKGROUND THREAD (see
-// LazyPluginScanThread) — installing it in DllMain writes kb.exe code pages too
-// early and causes 0xC0000142.
-static Hook g_hookHandlerDispatch;
-static DWORD g_handlerDispatchTrampoline = 0;
-static bool g_handlerDispatchHooked = false;
-
-// Fired from HookedHandlerDispatch after the original dispatch completes.
-// eventName is a WIDE string (LPCWCH per the handler-dispatch signature).
-static void OnHandlerDispatch(const wchar_t* eventName) {
-    g_handlerDispatchFired = true;
-    g_handlerDispatchCount++; // v8.1 canary: only-increment, never reset
-
-    char nameBuf[64] = { 0 };
-    __try {
-        if (eventName && IsUsablePtr((DWORD)eventName)) {
-            WideCharToMultiByte(CP_ACP, 0, eventName, -1, nameBuf,
-                                (int)sizeof(nameBuf) - 1, NULL, NULL);
-            nameBuf[sizeof(nameBuf) - 1] = 0;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nameBuf[0] = 0;
-    }
-    KBLog("KBSE Core: handler dispatch '%s'", nameBuf);
-
-    __try {
-        TryRegister(REGSRC_HANDLER);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        KBLog("KBSE Core: handler dispatch registration crashed (SEH)");
-    }
-}
-
-// The handler-dispatch function is __stdcall with 4 stack args (a1, a2, eventName, a4), callee
-// cleans 16 bytes (retn 10h). Stack on entry: [ret, a1, a2, eventName, a4].
-//
-// Layout note (why push [esp+0x14] x4 works): after saving eventName with the
-// first push, the 4 original args form a contiguous block whose top element is
-// always at [esp+0x14] after each push — so pushing a4, eventName, a2, a1 in
-// that order rebuilds the exact [a1, a2, eventName, a4] layout for the
-// original call. After the trampoline's retn 10h we regain control, run
-// OnHandlerDispatch, then return with ret 10h to replicate stdcall cleanup.
-static void __declspec(naked) HookedHandlerDispatch() {
-    __asm {
-        push [esp + 0x0C]           ; save eventName (wide) for post-processing
-        push [esp + 0x14]           ; a4
-        push [esp + 0x14]           ; eventName
-        push [esp + 0x14]           ; a2
-        push [esp + 0x14]           ; a1
-        mov eax, dword ptr [g_handlerDispatchTrampoline]
-        call eax                    ; original (retn 10h cleans its own 16 bytes)
-        ; stack now: [eventName_copy, ret, a1, a2, eventName, a4]
-        push eax                    ; save original return value
-        mov eax, [esp + 4]          ; eventName_copy
-        push eax
-        call OnHandlerDispatch
-        add esp, 4
-        pop eax                     ; restore return value
-        add esp, 4                  ; drop eventName_copy
-        ret 10h                     ; pop ret + clean 16 bytes (stdcall parity)
-    }
-}
-
-static bool InstallHandlerDispatchHook() {
-    if (g_handlerDispatchHooked) return true;
-    HMODULE kbExe = GetModuleHandleA("kb.exe");
-    if (!kbExe) kbExe = GetModuleHandleA("kbDarkside.exe");
-    if (!kbExe) return false;
-    DWORD base = (DWORD)kbExe;
-    DWORD addr = base - 0x400000 + HANDLER_DISPATCH_VA; // VA formula
-    KBLog("KBSE Core: handler dispatch at 0x%X, hooking", addr);
-    if (!g_hookHandlerDispatch.Install(addr, HookedHandlerDispatch, &g_handlerDispatchTrampoline)) {
-        KBLog("KBSE Core: FAILED to hook handler dispatch");
-        return false;
-    }
-    g_handlerDispatchTrampoline = (DWORD)g_hookHandlerDispatch.trampoline;
-    g_handlerDispatchHooked = true;
-    KBLog("KBSE Core: handler dispatch hook installed");
-    return true;
-}
+// Handler dispatch hook (named_handler_dispatch) removed 2026-09-11 — the detour, ring,
+// per-event KBLog, and the crash-report section moved to kbse_crashlog (single
+// owner; core and plugin swapped ownership in the same release). Lua
+// registration is driven by the reg-wrapper hook alone; PeekMessageW stays a
+// one-shot startup fallback disarmed by g_wrapperFired.
 
 // ── RegisterLuaCFunction (v5+) ─────────────────────────────────────────
 // Placeholder: plugin Lua registration not yet implemented.
@@ -3828,39 +4908,6 @@ static bool CheckPluginCoreVersion(HMODULE hPlugin, const char* dllName) {
 static bool g_pluginsScanned = false;
 static HMODULE g_pluginHandles[64];
 static int g_pluginCount = 0;
-// v18 UI control event callback — the frame-vtable hook is not implemented in
-// this publish source drop (it ships for reference); expose the member as a
-// stub that refuses registration.
-static bool RegisterUiControlEventCallbackStub(KBSE_UiControlEvent_Callback callback) {
-    (void)callback;
-    return false;
-}
-
-// v18 CallLuaGlobal — not implemented in this publish source drop (reference
-// only); expose the member as a stub returning 0.
-static int CallLuaGlobalStub(const char* name) {
-    (void)name;
-    return 0;
-}
-
-// v19 directory-enumeration hooks — not implemented in this publish source
-// drop. Expose stubs that refuse registration; Real* accessors stay NULL.
-static bool RegisterFindFirstFileWCallbackStub(KBSE_FindFirstFileW_Callback callback) {
-    (void)callback; return false;
-}
-static bool RegisterFindFirstFileACallbackStub(KBSE_FindFirstFileA_Callback callback) {
-    (void)callback; return false;
-}
-static bool RegisterGetFileAttributesWCallbackStub(KBSE_GetFileAttributesW_Callback callback) {
-    (void)callback; return false;
-}
-static bool RegisterGetFileAttributesACallbackStub(KBSE_GetFileAttributesA_Callback callback) {
-    (void)callback; return false;
-}
-static bool RegisterGetFileSizeCallbackStub(KBSE_GetFileSize_Callback callback) {
-    (void)callback; return false;
-}
-
 void ScanAndLoadPlugins() {
     // v8.1 canary diagnostics: fill the sentinel region ONCE at startup (before
     // any plugin code runs). GetLuaRegCrashState scans it at crash time.
@@ -3881,11 +4928,25 @@ void ScanAndLoadPlugins() {
 
     CreateDirectoryA(pluginDir, NULL);
 
+    // Core's OWN plugin scan must bypass the v19 enumeration hooks. After the
+    // first plugin registers a FindNextFileA callback, a hooked scan would feed
+    // core's own plugin-directory entries into plugin callbacks. Resolve the raw
+    // APIs from kernelbase directly for this scan.
+    HMODULE hKbScan = GetModuleHandleA("kernelbase.dll");
+    FindFirstFileA_t scanFirst = hKbScan ? (FindFirstFileA_t)GetProcAddress(hKbScan, "FindFirstFileA") : NULL;
+    FindNextFileA_t  scanNext  = hKbScan ? (FindNextFileA_t)GetProcAddress(hKbScan, "FindNextFileA") : NULL;
+    BOOL (WINAPI *scanClose)(HANDLE) =
+        hKbScan ? (BOOL (WINAPI *)(HANDLE))GetProcAddress(hKbScan, "FindClose") : NULL;
+    if (!scanFirst || !scanNext || !scanClose) {
+        KBLog("KBSE Core: WARNING raw enum APIs unresolved - plugin scan aborted");
+        return;
+    }
+
     char searchPath[MAX_PATH];
     snprintf(searchPath, MAX_PATH, "%s\\*.dll", pluginDir);
 
     WIN32_FIND_DATAA findData;
-    HANDLE hFind = FindFirstFileA(searchPath, &findData);
+    HANDLE hFind = scanFirst(searchPath, &findData);
     if (hFind == INVALID_HANDLE_VALUE) return;
 
     do {
@@ -3914,30 +4975,12 @@ void ScanAndLoadPlugins() {
         if (loadFn) {
             static KBSEInterface intfc;
             ZeroMemory(&intfc, sizeof(intfc));
-            intfc.kbseVersion = 18;   // v18: UI control event callback (stub in publish drop)
+            intfc.kbseVersion = 19;   // v19: directory-enumeration hooks (core-owned handle; FindFirst/GetFileAttributes callbacks)
             intfc.runtimeVersion = 1;
             intfc.QueryInterface = NULL;
             intfc.GetPluginHandle = NULL;
             // v16: current kbse_core version query
             intfc.GetCoreVersion = CoreGetCoreVersion;
-
-            // v18: UI control event callback — stub in the publish source drop.
-            intfc.RegisterUiControlEventCallback = RegisterUiControlEventCallbackStub;
-            intfc.CallLuaGlobal = CallLuaGlobalStub;
-            // v19: directory-enumeration hooks — stubbed in the publish drop.
-            intfc.RegisterFindFirstFileWCallback = RegisterFindFirstFileWCallbackStub;
-            intfc.RegisterFindFirstFileACallback = RegisterFindFirstFileACallbackStub;
-            intfc.RegisterGetFileAttributesWCallback = RegisterGetFileAttributesWCallbackStub;
-            intfc.RegisterGetFileAttributesACallback = RegisterGetFileAttributesACallbackStub;
-            intfc.RealFindFirstFileW = NULL;
-            intfc.RealFindFirstFileA = NULL;
-            intfc.RealFindNextFileW = NULL;
-            intfc.RealFindNextFileA = NULL;
-            intfc.RealFindClose = NULL;
-            intfc.RealGetFileAttributesW = NULL;
-            intfc.RealGetFileAttributesA = NULL;
-            intfc.RegisterGetFileSizeCallback = RegisterGetFileSizeCallbackStub;
-            intfc.RealGetFileSize = NULL;
             intfc.RegisterCreateFileWCallback = RegisterCreateFileWCallback;
             intfc.RegisterGetTickCountCallback = RegisterGetTickCountCallback;
             intfc.RegisterGetTickCount64Callback = RegisterGetTickCount64Callback;
@@ -3970,7 +5013,7 @@ void ScanAndLoadPlugins() {
             intfc.RegisterKfsPosQueryCallback = RegisterKfsPosQueryCallback;
             intfc.RegisterKfsCloseCallback = RegisterKfsCloseCallback;
 
-            // v14+: KFS archive-open hook — fires with the archive
+            // v14+: KFS archive-open hook (kfs_archive_open) — fires with the archive
             // object's central-directory geometry so a plugin can preload the
             // whole central directory at open (the "second path": memory-serve
             // the structure parsing instead of read-ahead chunk caching).
@@ -4001,10 +5044,42 @@ void ScanAndLoadPlugins() {
             // at plugin load time; populated lazily when D3D9 hooks install)
             intfc.RealDrawIndexedPrimitive = CoreRealDrawIndexedPrimitive;
 
-            // mesh loading callback
+            // v17+: Device creation / reset hooks + real accessors
+            intfc.RegisterCreateDeviceCallback = RegisterCreateDeviceCallback;
+            intfc.RegisterDeviceResetCallback = RegisterDeviceResetCallback;
+            intfc.RealCreateDevice = CoreRealCreateDevice;
+            intfc.RealReset = CoreRealReset;
+
+            // v18+: UI control event callback (core-owned hover-dispatch hook +
+            // lazy frame-vtable handle_event patch). See the v18 section above.
+            intfc.RegisterUiControlEventCallback = RegisterUiControlEventCallback;
+            // v18+: safe Lua-global call by name (LOOKUP + CALL_FN; see the
+            // CallLuaGlobalImpl section above).
+            intfc.CallLuaGlobal = CallLuaGlobalImpl;
+
+            // v19+: directory-enumeration hooks (core-owned; a plugin's
+            // FindFirstFile callback returns synthetic entries and core owns the
+            // enumeration handle). Zero callbacks = hooks never installed.
+            intfc.RegisterFindFirstFileWCallback = RegisterFindFirstFileWCallback;
+            intfc.RegisterFindFirstFileACallback = RegisterFindFirstFileACallback;
+            intfc.RegisterGetFileAttributesWCallback = RegisterGetFileAttributesWCallback;
+            intfc.RegisterGetFileAttributesACallback = RegisterGetFileAttributesACallback;
+            intfc.RealFindFirstFileW = CoreRealFindFirstFileW;
+            intfc.RealFindFirstFileA = CoreRealFindFirstFileA;
+            intfc.RealFindNextFileW = CoreRealFindNextFileW;
+            intfc.RealFindNextFileA = CoreRealFindNextFileA;
+            intfc.RealFindClose = CoreRealFindClose;
+            intfc.RealGetFileAttributesW = CoreRealGetFileAttributesW;
+            intfc.RealGetFileAttributesA = CoreRealGetFileAttributesA;
+            // v19+: GetFileSize override for served/synthetic handles whose
+            // logical length differs from the backing file's on-disk size.
+            intfc.RegisterGetFileSizeCallback = RegisterGetFileSizeCallback;
+            intfc.RealGetFileSize = CoreRealGetFileSize;
+
+            // mesh_load_hook mesh loading callback
             intfc.RegisterSub828BB0Callback = RegisterSub828BB0Callback;
 
-            // render callback
+            // mesh_render_hook render callback
             intfc.RegisterSub807C90Callback = RegisterSub807C90Callback;
 
             // Lua loader callback (v4+)
@@ -4042,8 +5117,8 @@ void ScanAndLoadPlugins() {
             bool ok = loadFn(&intfc);
             KBLog("KBSE Core: plugin %s -> %s", findData.cFileName, ok ? "OK" : "FAIL");
         }
-    } while (FindNextFileA(hFind, &findData));
-    FindClose(hFind);
+    } while (scanNext(hFind, &findData));
+    scanClose(hFind);
 }
 
 static void EnsurePluginsScanned() {
@@ -4063,16 +5138,14 @@ static DWORD WINAPI LazyPluginScanThread(LPVOID) {
     CheckCoreBuildSkew();
     Sleep(100);
     EnsurePluginsScanned();
-    // Install the handler dispatch hook from a background thread (NOT DllMain):
+    // Install the reg wrapper hook from a background thread (NOT DllMain):
     // it writes kb.exe code pages, which is too early during DllMain and caused
-    // 0xC0000142. The hook drives Lua registration at safe handler-dispatch
-    // points instead of PeekMessageW.
-    InstallHandlerDispatchHook();
-    // Also from this background thread (NOT DllMain): the reg wrapper hook
-    // writes kb.exe code pages. It fires on every new game / save-load during
-    // Lua API init (init → reg wrapper), making registration safe by
-    // construction; the handler dispatch hook above stays as a redundant
-    // trigger and PeekMessageW degrades to a one-shot startup fallback.
+    // 0xC0000142. It fires on every new game / save-load during Lua API init
+    // (lua_api_init_function → lua_register_wrapper), making registration safe by construction;
+    // PeekMessageW degrades to a one-shot startup fallback (disarmed by
+    // g_wrapperFired). The handler-dispatch diagnostic detour (named_handler_dispatch) is
+    // owned by kbse_crashlog since 2026-09-11 — that plugin installs it from
+    // KBSEPlugin_Load, which runs on this same background thread.
     InstallRegWrapperHook();
     return 0;
 }

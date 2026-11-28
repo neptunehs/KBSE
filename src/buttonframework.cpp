@@ -34,7 +34,7 @@
 //     deliver events through `frame->vtable[+0x58](frame, code, name)`:
 //     click_dispatcher does `...; push name; push 0Ch; mov ecx,frame; call [v+58h]`.
 //     code 0xC = click. The core patches that vtable slot.
-//   - form factory form_factory (Rimage address 0xC0D40), __stdcall(game, cp, 0, name, id),
+//   - form factory form_factory (module offset 0xC0D40), __stdcall(game, cp, 0, name, id),
 //     retn 14h. game = *(DWORD*)(kbBase + 0x179CA14) (image address 0x1B9CA14 slot).
 //   - Lua: `lua` triggers call the target global DIRECTLY from the UI-event
 //     context through the core's v18 CallLuaGlobal accessor (LOOKUP + CALL_FN,
@@ -117,7 +117,7 @@ static const DWORD kRvaPushNum     = 0x2BD080;   // image address 0x6BD080 PUSH_
 // The attack framework hangs off the world/base root slot, i.e. the SAME global
 // the chat trigger already uses: kRvaWorldGlob = 0x17A3F24, whose tools name is
 // world_root_slot / world_root_slot. That name is a image address — module offset = image address - 0x400000 — and
-// kbse_core calls the same address GAME_BASE_STRUCT_Rimage address 0x017A3F24.
+// kbse_core calls the same address GAME_BASE_STRUCT_RVA 0x017A3F24.
 //
 // ⚠️ 2026-09-26: a first cut of the probe declared its own copy of this constant
 // as 0x1BA3F24 (the image address), so the read landed at kbBase + 0x1BA3F24 = 0x1FA3F24 —

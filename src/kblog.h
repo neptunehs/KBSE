@@ -1,13 +1,15 @@
 // kblog.h — Host-variant-aware file logger for KBSE
 //
-// The KB engine ships two executables that both load this proxy:
+// The KB engine ships two executables that both load the KBSE core:
 //   - kb.exe      (the game)   → KB variant
 //   - editor.exe  (map editor) → KBEE variant
 // KBSE routes plugins and log files per host. There is deliberately NO
 // filename-based host detection: an exe can be renamed, so we discriminate by
-// scanning the LIVE (post-unpack) image of the host module for a distinctive
-// editor-only data literal. version.dll is injected after the packer stub has
-// unpacked the real image, so the on-disk packer never interferes.
+// scanning the LIVE image of the host module for a distinctive editor-only data
+// literal. The core (kbse.dll) is loaded very early — injected by
+// kbse_loader.exe while the host is still suspended, i.e. before the packer
+// stub has run — so the discriminator must not depend on unpacked code (the
+// UPX section-name check in ScanHostForKbee is timing-safe for this reason).
 //
 // Each DLL that includes this header gets its OWN per-module copy of the
 // detection (static locals), so every plugin and the core settle on the same
@@ -47,7 +49,7 @@ inline const BYTE* MemSearch(const BYTE* hay, size_t hlen,
 // Read the host module's mapped PE header and look for a TIMING-SAFE editor
 // discriminator. editor.exe is UPX-packed (sections UPX0/UPX1/.rsrc); kb.exe is
 // NOT UPX-packed. The PE section-name table is readable IMMEDIATELY from
-// version.dll's DllMain (it lives in the always-committed image header), so
+// kbse.dll's DllMain (it lives in the always-committed image header), so
 // this works BEFORE the packer unpacks — unlike scanning unpacked .rdata,
 // which failed earlier. Backed up by the unpacked .rdata signature once the
 // image is unpacked (belt-and-suspenders). Returns true when the running host
@@ -109,7 +111,7 @@ inline bool ScanHostForKbee() {
 
 // Determine the host variant once per module (memoized per DLL). Safe because
 // ScanHostForKbee() uses the timing-safe UPX header check (works even from
-// version.dll's DllMain, before the packer unpacks). Every module in the
+// kbse.dll's DllMain, before the packer unpacks). Every module in the
 // process therefore settles on the SAME variant regardless of when it first
 // queries.
 inline Variant DetectHostVariant() {

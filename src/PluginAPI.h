@@ -148,29 +148,42 @@ typedef void (*KBSE_SetVertexShader_Post_Callback)(
     IDirect3DDevice9* device,
     IDirect3DVertexShader9* pShader);
 
+// ── Device creation / reset callbacks (v17+) ─────────────────────────────
+// Core hooks the function BODIES of IDirect3D9::CreateDevice and
+// IDirect3DDevice9::Reset (5-byte JMP + trampoline; never vtable writes —
+// DXVK exposes a read-only vtable). Callbacks receive the MUTABLE
+// D3DPRESENT_PARAMETERS the game is about to use: modify Windowed /
+// FullScreen_RefreshRateInHz / size fields in place, then return; core
+// passes the (possibly modified) struct to the real function. No skip
+// semantics — device creation always runs.
+typedef void (*KBSE_CreateDevice_Callback)(
+    IDirect3D9* d3d9, D3DPRESENT_PARAMETERS* pp);
+typedef void (*KBSE_DeviceReset_Callback)(
+    IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp);
+
 // PeekMessageW callback — called after real PeekMessageW returns
 // lpMsg is the message (can be read/modified by plugins)
 // result is the return value from the real PeekMessageW
 typedef void (*KBSE_PeekMessageW_Callback)(LPMSG lpMsg, BOOL result);
 
-// Mesh loading callback — called when game loads a BMA/BMS mesh
+// mesh_load_hook mesh loading callback — called when game loads a BMA/BMS mesh
 typedef void (*KBSE_Sub828BB0_Callback)(const char* filename, void* meshPtr);
 
-// Render callback — called after game renders a mesh (one per mesh)
+// mesh_render_hook render callback — called after game renders a mesh (one per mesh)
 // modelName: model filename resolved from the hash table by mesh pointer
 // meshPtr: pointer to the mesh that was rendered
 typedef void (*KBSE_Sub807C90_Callback)(const char* modelName, void* meshPtr);
 
-// Lua loader callback — called when game loads a Lua file
+// lua_file_loader Lua loader callback — called when game loads a Lua file
 // L = lua_State* (from EAX), source = Lua filename being loaded
 typedef void (*KBSE_Sub5CE270_Callback)(void* L, const char* source);
 
-// Game abort callback — called when the game's unified abort
+// game_abort_routine game abort callback — called when the game's unified abort
 // routine fires (controlled abort, NOT an exception; VEH does not trigger).
 // message = pre-formatted abort reason (often includes source file + line).
 typedef void (*KBSE_GameAbort_Callback)(const char* message);
 
-// Game log dispatch callback — called when the game formats and
+// game_log_dispatch game log dispatch callback — called when the game formats and
 // dispatches a log line (Lua load/execute errors, warnings, etc.).
 // message = pre-formatted log line.
 typedef void (*KBSE_GameLog_Callback)(const char* message);
@@ -201,13 +214,13 @@ typedef bool (*KBSE_AnimLoad_Callback)(void* unit, const char* actionName, char*
 
 // ── KFS file-object method callbacks (v13+) ───────────────────────────────
 // kb.exe parses .kfs archives through a shared file-object method table
-// (open / read / write / pos-query / seek / close methods)
-// The structure parser
+// (kfs_open open / kfs_read read / kfs_write write / kfs_pos_query
+// pos-query / kfs_seek seek / kfs_close close). The structure parser
 // issues millions of 1-byte reads through the READ method. These callbacks let
 // a plugin virtualize read/seek/pos-query/close and serve bytes from a
 // read-ahead buffer (the "replace the slow primitive" approach).
 //
-// KfsRead — pre-hook on the kfs read method. EDX = hFile+1 (the object stores
+// KfsRead — pre-hook on kfs_read (READ). EDX = hFile+1 (the object stores
 // HANDLE+1); here hFile is the real OS handle (already decremented). Return
 // true AND set *servedOut to the exact byte count written into lpBuffer to
 // consume the read (core returns that count to the game without calling the
@@ -215,22 +228,22 @@ typedef bool (*KBSE_AnimLoad_Callback)(void* unit, const char* actionName, char*
 typedef bool (*KBSE_KfsRead_Callback)(
     HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD* servedOut);
 
-// KfsSeek — pre-hook on the kfs seek method. moveMethod: 0=FILE_BEGIN,
+// KfsSeek — pre-hook on kfs_seek (SEEK). moveMethod: 0=FILE_BEGIN,
 // 1=FILE_CURRENT, 2=FILE_END (normalized by the original). The original
 // SetFilePointer ALWAYS runs after the callbacks (OS pointer stays in sync);
 // the callback only updates virtual state.
 typedef void (*KBSE_KfsSeek_Callback)(HANDLE hFile, DWORD offset, DWORD moveMethod);
 
-// KfsPosQuery — pre-hook on the kfs position-query method. Return the virtual
+// KfsPosQuery — pre-hook on kfs_pos_query (position query). Return the virtual
 // position, or (DWORD)-1 to fall through to the original query.
 typedef DWORD (*KBSE_KfsPosQuery_Callback)(HANDLE hFile);
 
-// KfsClose — pre-hook on the kfs close method. The original CloseHandle always
+// KfsClose — pre-hook on kfs_close (CLOSE). The original CloseHandle always
 // runs after the callbacks; use this to free cache state.
 typedef void (*KBSE_KfsClose_Callback)(HANDLE hFile);
 
 // KfsArchiveOpen — v14 callback. Fired by the core right after the game's kfs
-// archive-open function returns. hFile = real OS handle.
+// archive-open function (kfs_archive_open) returns. hFile = real OS handle.
 // cdOffset = central-directory offset, cdSize = central-directory size,
 // baseOffset = archive base offset. The absolute central-directory start is
 // cdOffset + baseOffset (the exact target the game seeks to before parsing
@@ -254,10 +267,16 @@ typedef void (*KBSE_MoveFileA_Callback)(
 
 // ── UI control event callback (v18+) ──────────────────────────────────────
 // Fired when the game dispatches a control event through a form frame's
-// handle_event (frame vtable slot +0x58). eventCode 0xC = click; frame is the
-// form frame object the event was dispatched in (valid only during the call);
-// controlName is the .ui gui_object_name (valid only during the call). Core owns
-// the hook; plugins only register callbacks.
+// handle_event (frame vtable slot +0x58). eventCode semantics (empirical):
+//   0xC = click, 0xD = other click (state2/right), 0xE = press, 0xF = release,
+//   0x1/0x2/0x3 = hover enter/leave broadcasts (high frequency).
+// frame = the form's frame object the event was dispatched in (the object whose
+// vtable slot +0x58 is being entered; `frame->handle_event(code,name)`). Use it
+// to synthesize another event in the SAME form, or to identify the active form.
+// Valid ONLY during the callback — do not retain it across ticks.
+// controlName is the .ui gui_object_name (pointer into the live control object;
+// valid ONLY during the callback — copy it if you must retain it).
+// The core owns the hook (frame-vtable patch); plugins only register callbacks.
 typedef void (*KBSE_UiControlEvent_Callback)(void* frame, int eventCode, const char* controlName);
 
 // ── Directory enumeration hooks (v19) ─────────────────────────────────────
@@ -362,13 +381,13 @@ struct KBSEInterface {
         UINT MinVertexIndex, UINT NumVertices,
         UINT StartIndex, UINT PrimitiveCount);
 
-    // Mesh loading callback registration
+    // mesh_load_hook mesh loading callback registration
     bool (*RegisterSub828BB0Callback)(KBSE_Sub828BB0_Callback callback);
 
-    // Render callback registration
+    // mesh_render_hook render callback registration
     bool (*RegisterSub807C90Callback)(KBSE_Sub807C90_Callback callback);
 
-    // Lua loader callback registration
+    // Lua loader callback registration (lua_file_loader)
     bool (*RegisterLuaLoaderCallback)(KBSE_Sub5CE270_Callback callback);
 
     // PeekMessageW callback registration (v4+)
@@ -384,10 +403,10 @@ struct KBSEInterface {
     bool (*RegisterLuaCFunction)(const char* tableName, const char* funcName, KBSE_LuaFunction func);
 
     // ── Game crash / log hooks (v7+) ─────────────────────────────────────────
-    // Game abort callback — authoritative controlled-abort cause.
+    // Game abort callback (game_abort_routine) — authoritative controlled-abort cause.
     bool (*RegisterGameAbortCallback)(KBSE_GameAbort_Callback callback);
 
-    // Game log dispatch callback — real-time formatted log lines
+    // Game log dispatch callback (game_log_dispatch) — real-time formatted log lines
     // (Lua errors, warnings). Core formats the varargs; plugin only receives text.
     bool (*RegisterGameLogCallback)(KBSE_GameLog_Callback callback);
 
@@ -410,7 +429,7 @@ struct KBSEInterface {
     bool (*GetCrashSnapshots)(char* out, int outSize);
 
     // ── Animation load interception (v10+) ──────────────────────────────────
-    // Called by core when the game's animation loader loads a
+    // Called by core when the game's animation loader (animation_loader) loads a
     // .bsa for a unit playing a named action. unit = the atom body
     // (client_arena_actor_c +0x10; 0 if not inside a unit action playback),
     // actionName = action being played (e.g. "attack"), fileName = the bsa
@@ -450,8 +469,8 @@ struct KBSEInterface {
 
     // ── KFS file-object method hooks (v13+) ───────────────────────────────
     // kb.exe (CW) / KBWotN.exe parse .kfs archives through a shared file-object
-    // method table (open / read / write / pos-query / seek / close).
-    // The structure
+    // method table (kfs_open open / kfs_read read / kfs_write write /
+    // kfs_pos_query pos-query / kfs_seek seek / kfs_close close). The structure
     // parser issues millions of 1-byte reads through the READ method (2-4
     // syscalls per header field). These hooks let a plugin virtualize the
     // read/seek/pos-query/close methods for kfs handles and serve bytes from a
@@ -467,7 +486,7 @@ struct KBSEInterface {
     bool (* RegisterKfsCloseCallback)(KBSE_KfsClose_Callback callback);
 
     // ── KFS archive-open hook (v14+) ────────────────────────────────────────
-    // Fires after the kfs archive-open function returns, with the archive
+    // Fires after kfs_archive_open (the kfs archive open) returns, with the archive
     // object's central-directory geometry (cdOffset/cdSize/baseOffset) — lets a
     // plugin preload the whole central directory at open so the subsequent
     // entry-by-entry structure parsing hits memory. Appended at the END of the
@@ -496,16 +515,37 @@ struct KBSEInterface {
     // is append-only.
     UInt32 (* GetCoreVersion)(void);
 
+    // ── Device creation / reset hooks (v17+) ─────────────────────────────
+    // Centralized IDirect3D9::CreateDevice + IDirect3DDevice9::Reset hooks.
+    // Core installs one body-hook per function; plugins register callbacks
+    // that mutate D3DPRESENT_PARAMETERS in place. Real* accessors are the
+    // trampolines (bypass callbacks, never re-enter the hooks). Appended at
+    // the END of the struct — the interface is append-only (prebuilt plugin
+    // DLLs read members by fixed offset; never insert mid-struct).
+    bool (* RegisterCreateDeviceCallback)(KBSE_CreateDevice_Callback callback);
+    bool (* RegisterDeviceResetCallback)(KBSE_DeviceReset_Callback callback);
+    HRESULT (__stdcall * RealCreateDevice)(
+        IDirect3D9* d3d9, UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow,
+        DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pPresentationParameters,
+        IDirect3DDevice9** ppReturnedDeviceInterface);
+    HRESULT (__stdcall * RealReset)(
+        IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pPresentationParameters);
+
     // ── UI control event callback (v18+) ───────────────────────────────────
-    // Core installs the hook; plugins register one callback. Appended at the
-    // END of the struct — the interface is append-only.
+    // Core installs ONE hook on the game's hover dispatcher and lazily patches
+    // the frame vtable +0x58 (handle_event) slot of every form it sees. Plugins
+    // register a callback that receives (frame, eventCode, controlName) for
+    // control events (0xC = click). Appended at the END of the struct — the
+    // interface is append-only (prebuilt plugin DLLs read members by fixed
+    // offset; never insert mid-struct).
     bool (* RegisterUiControlEventCallback)(KBSE_UiControlEvent_Callback callback);
 
     // ── Call a Lua global by name (v18+) ───────────────────────────────────
     // Call a Lua global function by name (no arguments, no return). Core owns all
     // Lua VM interaction. Returns 1 if the function existed and was invoked,
-    // 0 on: null name / VM not ready / not a function / SEH fault. Appended at
-    // the END of the struct — the interface is append-only.
+    // 0 on: null name / VM not ready / not a function / SEH fault. Safe to call
+    // from the UI control-event callback context (interactive main thread).
+    // Appended at the END of the struct — the interface is append-only.
     int (* CallLuaGlobal)(const char* name);
 
     // ── Directory enumeration hooks (v19+) ─────────────────────────────────
